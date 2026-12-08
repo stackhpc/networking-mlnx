@@ -1,0 +1,22 @@
+---
+upgrade:
+  - |
+    A database migration adds the primary keys of the ``sdn_journal`` and
+    ``sdn_maintenance`` tables, on ``id``, which the migrations that created
+    them left out. Run
+    ``neutron-db-manage --subproject networking-mlnx upgrade head``. On
+    MySQL and MariaDB, adding the key rebuilds the ``sdn_journal`` table,
+    which takes longer the more rows it has; on Galera, it blocks writes to
+    the cluster meanwhile. The migration fails if two rows of a table have
+    the same ``id``. It skips a table that already has a primary key on
+    ``id``, and warns about one that has a primary key on other columns.
+fixes:
+  - |
+    The ``mlnx_sdn_assist`` journal no longer locks every row of the
+    ``sdn_journal`` table each time it changes the state of a row. The table
+    had no primary key, so the database scanned, and locked, the whole table
+    to find the row, until the transaction ended. Binding or deleting a port
+    on a synced network, which records a journal row, waited for it, and the
+    wait grew with the number of rows that the table keeps, such as
+    completed and failed ones. On Galera, every node also scanned the whole
+    table to apply each change.
