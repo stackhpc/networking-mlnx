@@ -104,6 +104,34 @@ class TestMlnxEswitchRpcCallbacks(base.BaseTestCase):
         self.rpc_callbacks.port_update('context', port=port)
         add_port_update.assert_called_once_with(
             (port['mac_address'], port['binding:profile']['pci_slot']))
+        self.rpc_callbacks.agent.ports_changed.assert_called_once_with(
+            host=None, mac=port['mac_address'])
+
+    def test_port_update_notes_change(self):
+        port = {'id': 'port-id', 'mac_address': '10:20:30:40:50:60',
+                'binding:host_id': 'host1', 'binding:profile': {}}
+        self.rpc_callbacks.port_update('context', port=port)
+        self.rpc_callbacks.agent.ports_changed.assert_called_once_with(
+            host='host1', mac='10:20:30:40:50:60')
+
+    def test_port_delete_of_port_on_host(self):
+        agent = self.rpc_callbacks.agent
+        agent.conf.host = 'host1'
+        agent.host_port_ids = frozenset(['port-id'])
+        self.rpc_callbacks.port_delete('context', port_id='port-id')
+        agent.ports_changed.assert_called_once_with(host='host1')
+
+    def test_port_delete_of_other_port(self):
+        agent = self.rpc_callbacks.agent
+        agent.host_port_ids = frozenset(['port-id'])
+        self.rpc_callbacks.port_delete('context', port_id='other-id')
+        agent.ports_changed.assert_not_called()
+
+    def test_binding_deactivate_notes_change(self):
+        self.rpc_callbacks.binding_deactivate('context', port_id='port-id',
+                                              host='host1')
+        self.rpc_callbacks.agent.ports_changed.assert_called_once_with(
+            host='host1')
 
     def test_binding_activate(self):
         agent = self.rpc_callbacks.agent
@@ -118,6 +146,7 @@ class TestMlnxEswitchRpcCallbacks(base.BaseTestCase):
                                             host='host1')
         agent.add_port_update.assert_called_once_with(
             ('10:20:30:40:50:60', '0000:05:00.4'))
+        agent.ports_changed.assert_called_once_with(host='host1')
 
     def test_binding_activate_port_with_inactive_binding(self):
         # The VF was attached while the port was still bound to the source
@@ -147,6 +176,7 @@ class TestMlnxEswitchRpcCallbacks(base.BaseTestCase):
         self.rpc_callbacks.binding_activate('context', port_id='port-id',
                                             host='host2')
         agent.add_port_update.assert_not_called()
+        agent.ports_changed.assert_not_called()
 
     def test_port_update_no_pci(self):
         port = {
@@ -476,18 +506,23 @@ class TestEswitchAgent(base.BaseTestCase):
 
     def _port(self, vnic, status='ACTIVE', host='host1', admin_state_up=True):
         mac, pci_slot = vnic
-        return {'mac_address': mac, 'status': status,
+        return {'id': 'port-%s' % mac, 'mac_address': mac, 'status': status,
                 'admin_state_up': admin_state_up,
                 'binding:host_id': host,
                 'binding:profile': {'pci_slot': pci_slot}}
 
-    def _sync_link_states(self, vnics, ports):
+    def _sync_link_states(self, vnics, ports, now=None):
         self.agent.conf.host = 'host1'
         self.agent.eswitch.get_vnics.return_value = set(vnics)
         self.agent.plugin_rpc.get_ports_by_vnic_type_and_host.return_value = (
             ports)
         self.agent.eswitch.set_link.reset_mock()
-        self.agent._sync_link_states()
+        if now is None:
+            self.agent._sync_link_states()
+        else:
+            with mock.patch.object(mlnx_eswitch_neutron_agent.time,
+                                   'monotonic', return_value=now):
+                self.agent._sync_link_states()
         return {c[0][0]: c[0][1] if len(c[0]) > 1 else None
                 for c in self.agent.eswitch.set_link.call_args_list}
 
@@ -523,9 +558,189 @@ class TestEswitchAgent(base.BaseTestCase):
         self.assertEqual({self.VNIC_PORT_1[1]: self.VNIC_PORT_1[0]},
                          self._sync_link_states(
                              vnics, [self._port(self.VNIC_PORT_1)]))
-        # The port is no longer ACTIVE, for example after a binding change.
+        # The port is no longer ACTIVE, for example after a binding change,
+        # which Neutron tells the agent of.
+        self.agent.ports_changed(host='host1')
         self.assertEqual({self.VNIC_PORT_1[1]: None}, self._sync_link_states(
             vnics, [self._port(self.VNIC_PORT_1, status='DOWN')]))
+
+    def _rpc_count(self):
+        return self.agent.plugin_rpc.get_ports_by_vnic_type_and_host.call_count
+
+    def test_sync_link_states_checks_ports_only_when_needed(self):
+        vnics = [self.VNIC_PORT_1]
+        ports = [self._port(self.VNIC_PORT_1)]
+        self._sync_link_states(vnics, ports, now=1000)
+        self.assertEqual(1, self._rpc_count())
+        # Nothing has changed, so the last check is used.
+        self.assertEqual({self.VNIC_PORT_1[1]: self.VNIC_PORT_1[0]},
+                         self._sync_link_states(vnics, ports, now=1002))
+        self.assertEqual(1, self._rpc_count())
+        # A port of another host, with another mac, doesn't matter.
+        self.agent.ports_changed(host='host2', mac=self.VNIC_PORT_2[0])
+        self._sync_link_states(vnics, ports, now=1004)
+        self.assertEqual(1, self._rpc_count())
+        # The VF's port, wherever it is bound now.
+        self.agent.ports_changed(host='host2',
+                                 mac=self.VNIC_PORT_1[0].upper())
+        self._sync_link_states(vnics, ports, now=1006)
+        self.assertEqual(2, self._rpc_count())
+        self._sync_link_states(vnics, ports, now=1008)
+        self.assertEqual(2, self._rpc_count())
+
+    def test_sync_link_states_checks_ports_for_new_vf(self):
+        ports = [self._port(self.VNIC_PORT_1), self._port(self.VNIC_PORT_2)]
+        self._sync_link_states([self.VNIC_PORT_1], ports, now=1000)
+        self.assertEqual(
+            {self.VNIC_PORT_1[1]: self.VNIC_PORT_1[0],
+             self.VNIC_PORT_2[1]: self.VNIC_PORT_2[0]},
+            self._sync_link_states([self.VNIC_PORT_1, self.VNIC_PORT_2],
+                                   ports, now=1002))
+        self.assertEqual(2, self._rpc_count())
+        # A VF that is gone needs no check.
+        self._sync_link_states([self.VNIC_PORT_2], ports, now=1004)
+        self.assertEqual(2, self._rpc_count())
+
+    def test_sync_link_states_checks_ports_for_vf_attached_again(self):
+        # The instance was stopped and started again within the resync
+        # interval: the VF is the same, but its port may not be ready.
+        vnics = [self.VNIC_PORT_1]
+        self._sync_link_states(vnics, [self._port(self.VNIC_PORT_1)],
+                               now=1000)
+        self._sync_link_states([], [], now=1002)
+        self.assertEqual(
+            {self.VNIC_PORT_1[1]: None},
+            self._sync_link_states(
+                vnics, [self._port(self.VNIC_PORT_1, status='DOWN')],
+                now=1004))
+        self.assertEqual(2, self._rpc_count())
+
+    def test_check_ports_records_ports_of_host(self):
+        self._sync_link_states(
+            [self.VNIC_PORT_1],
+            [self._port(self.VNIC_PORT_1),
+             self._port(self.VNIC_PORT_2, host='host2')])
+        self.assertEqual(frozenset(['port-%s' % self.VNIC_PORT_1[0]]),
+                         self.agent.host_port_ids)
+
+    def test_ports_changed_ignores_other_hosts_and_macs(self):
+        self.agent.conf.host = 'host1'
+        self.agent._vnic_macs = frozenset([self.VNIC_PORT_1[0]])
+        self.agent.ports_changed(host='host2')
+        self.agent.ports_changed(mac=self.VNIC_PORT_2[0])
+        self.assertFalse(self.agent._ports_changed.is_set())
+        self.agent.ports_changed(host='host1')
+        self.assertTrue(self.agent._ports_changed.is_set())
+
+    def test_sync_link_states_checks_ports_while_vf_waits(self):
+        window = mlnx_eswitch_neutron_agent.LINK_WAIT_WINDOW
+        interval = cfg.CONF.AGENT.link_state_resync_interval
+        vnics = [self.VNIC_PORT_1]
+        down = [self._port(self.VNIC_PORT_1, status='DOWN')]
+        self._sync_link_states(vnics, down, now=1000)
+        self._sync_link_states(vnics, down, now=1002)
+        self.assertEqual(2, self._rpc_count())
+        # The port became ACTIVE, which Neutron doesn't tell the agent of.
+        self.assertEqual(
+            {self.VNIC_PORT_1[1]: self.VNIC_PORT_1[0]},
+            self._sync_link_states(vnics, [self._port(self.VNIC_PORT_1)],
+                                   now=1004))
+        self.assertEqual(3, self._rpc_count())
+        self._sync_link_states(vnics, [self._port(self.VNIC_PORT_1)],
+                               now=1006)
+        self.assertEqual(3, self._rpc_count())
+        # A port that stays down is only checked during the window, then
+        # at the resync interval.
+        self.agent.ports_changed(host='host1')
+        self._sync_link_states(vnics, down, now=2000)
+        self.assertEqual(4, self._rpc_count())
+        self._sync_link_states(vnics, down, now=2000 + window - 1)
+        self.assertEqual(5, self._rpc_count())
+        self._sync_link_states(vnics, down, now=2000 + window)
+        self.assertEqual(5, self._rpc_count())
+        self._sync_link_states(vnics, down,
+                               now=2000 + window - 1 + interval)
+        self.assertEqual(6, self._rpc_count())
+
+    def test_sync_link_states_wait_restarts_when_port_reported_up(self):
+        # The agent reported the port up long after the VF was attached, for
+        # example because the server timed out.
+        window = mlnx_eswitch_neutron_agent.LINK_WAIT_WINDOW
+        self.agent._link_state_resync_interval = 10 * window
+        vnics = [self.VNIC_PORT_1]
+        down = [self._port(self.VNIC_PORT_1, status='DOWN')]
+        self._sync_link_states(vnics, down, now=1000)
+        self._sync_link_states(vnics, down, now=1000 + window)
+        self.assertEqual(1, self._rpc_count())
+        mac, pci_slot = self.VNIC_PORT_1
+        self.agent.plugin_rpc.get_devices_details_list.return_value = [
+            {'device': mac, 'port_id': 'port-1',
+             'profile': {'pci_slot': pci_slot}, 'network_id': 'net-id',
+             'network_type': 'vlan', 'physical_network': 'physnet',
+             'segmentation_id': 4, 'admin_state_up': True}]
+        with mock.patch.object(self.agent, 'treat_vif_port'), \
+                mock.patch.object(mlnx_eswitch_neutron_agent.time,
+                                  'monotonic', return_value=1000 + window):
+            self.agent.treat_devices_added_or_updated(vnics)
+        self._sync_link_states(vnics, down, now=1002 + window)
+        self._sync_link_states(vnics, down, now=1000 + 2 * window - 1)
+        self.assertEqual(3, self._rpc_count())
+        self._sync_link_states(vnics, down, now=1000 + 2 * window)
+        self.assertEqual(3, self._rpc_count())
+
+    def test_admin_down_port_reported_up_does_not_restart_wait(self):
+        mac, pci_slot = self.VNIC_PORT_1
+        self.agent.plugin_rpc.get_devices_details_list.return_value = [
+            {'device': mac, 'port_id': 'port-1',
+             'profile': {'pci_slot': pci_slot}, 'network_id': 'net-id',
+             'network_type': 'vlan', 'physical_network': 'physnet',
+             'segmentation_id': 4, 'admin_state_up': False}]
+        with mock.patch.object(self.agent, 'treat_vif_port'):
+            self.agent.treat_devices_added_or_updated([self.VNIC_PORT_1])
+        self.assertEqual({}, self.agent._waiting_vnics)
+
+    def test_sync_link_states_checks_ports_at_resync_interval(self):
+        interval = cfg.CONF.AGENT.link_state_resync_interval
+        vnics = [self.VNIC_PORT_1]
+        self._sync_link_states(vnics, [self._port(self.VNIC_PORT_1)],
+                               now=1000)
+        self._sync_link_states(vnics, [self._port(self.VNIC_PORT_1)],
+                               now=1000 + interval - 1)
+        self.assertEqual(1, self._rpc_count())
+        # The port was set to ERROR without the agent being told.
+        self.assertEqual(
+            {self.VNIC_PORT_1[1]: None},
+            self._sync_link_states(
+                vnics, [self._port(self.VNIC_PORT_1, status='ERROR')],
+                now=1000 + interval))
+        self.assertEqual(2, self._rpc_count())
+
+    def test_sync_link_states_checks_ports_again_after_failure(self):
+        vnics = [self.VNIC_PORT_1]
+        rpc = self.agent.plugin_rpc.get_ports_by_vnic_type_and_host
+        rpc.side_effect = Exception
+        self._sync_link_states(vnics, [], now=1000)
+        rpc.side_effect = None
+        self.assertEqual(
+            {self.VNIC_PORT_1[1]: self.VNIC_PORT_1[0]},
+            self._sync_link_states(vnics, [self._port(self.VNIC_PORT_1)],
+                                   now=1002))
+        self.assertEqual(2, self._rpc_count())
+
+    def test_ports_changed_during_check_is_checked_again(self):
+        vnics = [self.VNIC_PORT_1]
+        rpc = self.agent.plugin_rpc.get_ports_by_vnic_type_and_host
+
+        def get_ports(*args):
+            self.agent.ports_changed(host='host1')
+            return [self._port(self.VNIC_PORT_1)]
+
+        rpc.side_effect = get_ports
+        self._sync_link_states(vnics, [], now=1000)
+        rpc.side_effect = None
+        self._sync_link_states(vnics, [self._port(self.VNIC_PORT_1)],
+                               now=1002)
+        self.assertEqual(2, self._rpc_count())
 
     def test_sync_link_states_disables_vf_that_is_gone(self):
         self._sync_link_states([self.VNIC_PORT_1],
@@ -620,6 +835,8 @@ class TestEswitchAgent(base.BaseTestCase):
         self.agent.plugin_rpc.get_ports_by_vnic_type_and_host.side_effect = (
             Exception)
         self._set_link_guid_mismatch(pci_slot)
+        # Something makes the agent check the ports again.
+        self.agent.ports_changed(host='host1')
         self._sync_link_states([self.VNIC_PORT_1], [])
         self.assertEqual(
             [mock.call(pci_slot, mac), mock.call(pci_slot)],

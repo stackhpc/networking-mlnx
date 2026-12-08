@@ -21,9 +21,18 @@ its network's partition key (pkey):
   function's link only while its port is ``ACTIVE``, administratively up and
   bound to the agent's host, and only if the virtual function has the GUID
   derived from the port's MAC address (comparing the 48 bits that the MAC
-  address gives). It checks this on every polling iteration, so enforcement
-  can lag by up to one interval, and disables the link otherwise. If it
-  can't reach the Neutron server, it keeps only the links it enabled for the
+  address gives), and disables the link otherwise. It sets the links on
+  every polling iteration. It asks the Neutron server for the ports of its
+  host when a virtual function is attached, when Neutron notifies it of a
+  change to one of these ports, such as a move to another host, an
+  administrative state change or a deletion, and on every iteration while a
+  virtual function waits for its port to become ``ACTIVE``, for up to 10
+  minutes after the agent reports the port up. So enforcement usually lags by
+  up to one interval. Neutron doesn't notify agents of every change, for
+  example when a port is unbound or set to ``ERROR``, so the agent also asks
+  every ``[AGENT] link_state_resync_interval`` seconds, which bounds the lag
+  in those cases. If it can't reach the Neutron server, it keeps only the
+  links it enabled for the
   same port, and disables every link after it restarts. A disabled link takes the port in
   the guest down, so this holds however Nova uses the port, including when it
   attaches an interface, migrates or resumes an instance, or doesn't wait for

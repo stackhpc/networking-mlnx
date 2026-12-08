@@ -52,6 +52,13 @@ PLUGGED_VNICS_RETRY_INTERVAL = 60
 # within seconds or never, for example when the VF was plugged for another
 # reason.
 PLUGGED_VNIC_MATCH_WINDOW = 600
+# How long to check the ports bound to this host at every polling interval
+# while a VF waits for its port to become ACTIVE, which happens without the
+# agent being told. That covers Nova's default vif_plugging_timeout, and the
+# SDN controller adding the port to its partition key. After that, a VF that
+# still waits, for example because its port is administratively down, is
+# only checked every [AGENT] link_state_resync_interval.
+LINK_WAIT_WINDOW = 600
 
 # The ways a VF plugged by Nova can match a port, see _match_plug().
 PLUG_FOR_PORT_BOUND_HERE = 'bound-here'
@@ -270,6 +277,8 @@ class MlnxEswitchRpcCallbacks(sg_rpc.SecurityGroupAgentRpcCallbackMixin):
     def port_update(self, context, **kwargs):
         port = kwargs.get('port')
         mac = port['mac_address']
+        self.agent.ports_changed(host=port.get(portbindings.HOST_ID),
+                                 mac=mac)
         pci_slot = None
         if port.get(portbindings.PROFILE):
             pci_slot = port[portbindings.PROFILE].get('pci_slot')
@@ -284,9 +293,19 @@ class MlnxEswitchRpcCallbacks(sg_rpc.SecurityGroupAgentRpcCallbackMixin):
                       "with MAC %(mac)s. skipping",
                       {'id': port['id'], 'mac': mac, 'pci_slot': pci_slot})
 
+    def port_delete(self, context, **kwargs):
+        # Neutron sends this for every port deleted anywhere, so only check
+        # the ports again for one bound to this host at the last check. Nova
+        # normally detaches the VF first.
+        port_id = kwargs.get('port_id')
+        if port_id and port_id in self.agent.host_port_ids:
+            LOG.debug("port_delete RPC received for port %s", port_id)
+            self.agent.ports_changed(host=self.agent.conf.host)
+
     def binding_activate(self, context, **kwargs):
         if kwargs.get('host') != self.agent.conf.host:
             return
+        self.agent.ports_changed(host=kwargs.get('host'))
         # Nova activates the binding of a live migrated instance on this
         # host. ML2 now waits for this agent to report the port up again.
         port_id = kwargs.get('port_id')
@@ -316,6 +335,7 @@ class MlnxEswitchRpcCallbacks(sg_rpc.SecurityGroupAgentRpcCallbackMixin):
     def binding_deactivate(self, context, **kwargs):
         # The port's link is disabled when the port is no longer bound to
         # this host, see MlnxEswitchNeutronAgent._sync_link_states().
+        self.agent.ports_changed(host=kwargs.get('host'))
         LOG.debug("binding_deactivate RPC received for port %s",
                   kwargs.get('port_id'))
 
@@ -346,6 +366,28 @@ class MlnxEswitchNeutronAgent(object):
         # pair. The mac is part of it because eswitchd disables the link
         # when the VF gets another port's GUID.
         self.link_states = {}
+        # What the last check of the ports bound to this host found, see
+        # _sync_link_states(): the (lower case mac, pci_slot) pairs of the
+        # VFs whose port is ready, or None if the last check failed or there
+        # was none; the VFs, as (mac, pci_slot) pairs, that it checked; and
+        # when it was, by time.monotonic().
+        self._ready_vnics = None
+        self._checked_vnics = frozenset()
+        self._ports_checked_at = None
+        # When each VF, as a (mac, pci_slot) pair, was first found waiting
+        # for its port to be ready, by time.monotonic().
+        self._waiting_vnics = {}
+        # The lower case macs of the attached VFs, and whether Neutron told
+        # the agent of a change to a port bound to this host, or to one of
+        # these VFs' ports, since the last check. The RPC callbacks read and
+        # set them in their own threads.
+        self._vnic_macs = frozenset()
+        self._ports_changed = threading.Event()
+        # The IDs of the ports bound to this host at the last check. The
+        # port_delete callback reads it in its own thread.
+        self.host_port_ids = frozenset()
+        self._link_state_resync_interval = (
+            cfg.CONF.AGENT.link_state_resync_interval)
         # The attached VFs, as (mac, pci_slot) pairs, whose port is bound to
         # another host, while it is live migrated to this host. They are
         # configured once Nova activates the port's binding on this host.
@@ -399,6 +441,7 @@ class MlnxEswitchNeutronAgent(object):
                                                   self.sg_agent)]
         # Define the listening consumers for the agent
         consumers = [[topics.PORT, topics.UPDATE],
+                     [topics.PORT, topics.DELETE],
                      [topics.NETWORK, topics.DELETE],
                      [topics.SECURITY_GROUP, topics.UPDATE],
                      [topics.PORT_BINDING, topics.DEACTIVATE],
@@ -423,6 +466,16 @@ class MlnxEswitchNeutronAgent(object):
                 self.inactive_binding_devices.add(device)
             else:
                 self.inactive_binding_devices.discard(device)
+
+    def ports_changed(self, host=None, mac=None):
+        """Note that a port may have changed, if it can matter here
+
+        :param host: the host that the port is bound to
+        :param mac: the port's mac address
+        """
+        if (host == self.conf.host or
+                (mac and mac.lower() in self._vnic_macs)):
+            self._ports_changed.set()
 
     def add_port_update(self, port):
         # hack to deal with the fact that eswitchd returns invalid macs
@@ -575,6 +628,11 @@ class MlnxEswitchNeutronAgent(object):
                 LOG.debug("Setting status for %s to UP", device)
                 self.plugin_rpc.update_device_up(
                     self.context, device, self.agent_id, self.conf.host)
+                if dev_details['admin_state_up']:
+                    # The port can only become ACTIVE from now on, so look
+                    # for that for the whole window from now. The link of an
+                    # administratively down port isn't enabled anyway.
+                    self._waiting_vnics[pair] = time.monotonic()
             elif no_active_binding:
                 # The port is live migrated to this host, and still bound to
                 # the source host. Leave the VF alone: it is configured once
@@ -621,6 +679,65 @@ class MlnxEswitchNeutronAgent(object):
             self.eswitch.port_release(pci_slot)
         return resync
 
+    def _get_ports_check_reason(self, vnics, now):
+        """Return why the ports bound to this host must be checked now
+
+        Each check asks the Neutron server for every direct port bound to
+        this host, so it is only done when the ports may have changed in a
+        way that matters for the VFs' links.
+
+        :return: the reason, or None if the last check is still good
+        """
+        if self._ready_vnics is None:
+            return "they haven't been checked, or the last check failed"
+        if self._ports_changed.is_set():
+            return "Neutron sent a change to a port"
+        if not vnics <= self._checked_vnics:
+            return "VFs have been attached or have another GUID"
+        if any(now - since < LINK_WAIT_WINDOW
+               for since in self._waiting_vnics.values()):
+            return "VFs are waiting for their port to be ready"
+        if now - self._ports_checked_at >= self._link_state_resync_interval:
+            return "[AGENT] link_state_resync_interval has passed"
+        return None
+
+    def _check_ports(self, vnics, ports_on_host, now):
+        """Get the VFs whose port is ready from the ports bound to this host
+
+        :return: set of (lower case mac, pci_slot) pairs, or None if the
+                 ports couldn't be fetched
+        """
+        # Clear it first, so that a change sent during the check is checked
+        # again.
+        self._ports_changed.clear()
+        try:
+            ports = ports_on_host.get()
+        except PortsUnavailable as e:
+            # Only links that this agent enabled for the same port stay up.
+            LOG.warning("Failed to get the ports bound to this host: %s", e)
+            ports = None
+        except Exception:
+            LOG.exception("Failed to get the ports bound to this host")
+            ports = None
+        if ports is None:
+            self._ready_vnics = None
+            return None
+        self.host_port_ids = frozenset(
+            port['id'] for port in ports
+            if port.get(portbindings.HOST_ID) == self.conf.host)
+        ready = set()
+        for port in ports:
+            profile = port.get(portbindings.PROFILE) or {}
+            if (port['status'] == constants.PORT_STATUS_ACTIVE and
+                    port['admin_state_up'] and
+                    port.get(portbindings.HOST_ID) == self.conf.host):
+                ready.add((port['mac_address'].lower(),
+                           profile.get('pci_slot')))
+        self._ready_vnics = ready
+        self._checked_vnics = frozenset(vnics)
+        self._ports_checked_at = now
+        return ready
+
     def _sync_link_states(self, ports_on_host=None):
         """Enable a VF's link only while its port may use the network
 
@@ -632,13 +749,18 @@ class MlnxEswitchNeutronAgent(object):
         does with the instance, for example when it attaches an interface
         or migrates an instance without waiting for the port.
 
+        The ports are checked again only when they may have changed, see
+        _get_ports_check_reason(). Otherwise the result of the last check is
+        used.
+
         :param ports_on_host: PortsOnHost to get the ports from
         """
         if ports_on_host is None:
             ports_on_host = PortsOnHost(self)
         # The mac is derived from the VF's GUID, so a VF that has another
         # port's GUID, or an invalid one, matches no port.
-        vnics = self.eswitch.get_vnics()
+        vnics = set(self.eswitch.get_vnics())
+        self._vnic_macs = frozenset(mac.lower() for mac, _pci in vnics)
         current_slots = {pci_slot for _mac, pci_slot in vnics}
         for pci_slot in set(self.link_states) - current_slots:
             # The VF is no longer assigned. eswitchd disables its link when
@@ -650,30 +772,29 @@ class MlnxEswitchNeutronAgent(object):
                               pci_slot)
                 continue
             del self.link_states[pci_slot]
+        for vnic in set(self._waiting_vnics) - vnics:
+            del self._waiting_vnics[vnic]
+        # Forget the VFs that are gone, so that one attached again, even
+        # with the same mac, is checked again.
+        self._checked_vnics = self._checked_vnics & vnics
         if not vnics:
             return
-        try:
-            ports = ports_on_host.get()
-        except PortsUnavailable as e:
-            # Only links that this agent enabled for the same port stay up.
-            LOG.warning("Failed to get the ports bound to this host: %s", e)
-            ports = None
-        except Exception:
-            LOG.exception("Failed to get the ports bound to this host")
-            ports = None
-        ready = set()
-        for port in ports or ():
-            profile = port.get(portbindings.PROFILE) or {}
-            if (port['status'] == constants.PORT_STATUS_ACTIVE and
-                    port['admin_state_up'] and
-                    port.get(portbindings.HOST_ID) == self.conf.host):
-                ready.add((port['mac_address'].lower(),
-                           profile.get('pci_slot')))
+        now = time.monotonic()
+        reason = self._get_ports_check_reason(vnics, now)
+        if reason:
+            LOG.debug("Checking the ports bound to this host: %s", reason)
+            ready = self._check_ports(vnics, ports_on_host, now)
+        else:
+            ready = self._ready_vnics
         for mac, pci_slot in vnics:
-            if ports is None:
+            if ready is None:
                 up = self.link_states.get(pci_slot) == (mac, True)
             else:
                 up = (mac.lower(), pci_slot) in ready
+            if up:
+                self._waiting_vnics.pop((mac, pci_slot), None)
+            else:
+                self._waiting_vnics.setdefault((mac, pci_slot), now)
             # Set the link every time, since Nova may have plugged the VF
             # again, which disables it, without the agent noticing.
             try:

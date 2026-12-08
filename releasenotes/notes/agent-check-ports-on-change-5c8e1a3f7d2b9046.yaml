@@ -1,0 +1,27 @@
+---
+fixes:
+  - |
+    ``neutron-mlnx-agent`` no longer asks the Neutron server for all the
+    ``direct`` ports of its host on every polling iteration while virtual
+    functions are attached. With many compute nodes, those requests could
+    overload the Neutron RPC workers, so that requests from agents timed
+    out. The agent now asks when a virtual function is attached, when
+    Neutron notifies it of a change to a port of its host or of one of its
+    virtual functions, including a deletion, and on every polling iteration
+    while a virtual function waits for its port to become ``ACTIVE``, for up
+    to 10 minutes after the agent reports the port up. So virtual functions
+    still get their link within one polling interval of their port becoming
+    ``ACTIVE``.
+upgrade:
+  - |
+    The new ``[AGENT] link_state_resync_interval`` option of
+    ``neutron-mlnx-agent``, 60 seconds by default, sets the longest time
+    between two requests for the ports of its host. Neutron doesn't notify
+    agents of every change to a port, so a virtual function whose port stops
+    being ``ACTIVE`` without a notification, for example because it is
+    unbound or set to ``ERROR`` while Nova leaves the virtual function
+    attached, can keep its link for up to this long, rather than one polling
+    interval. A virtual function whose port becomes ``ACTIVE`` more than 10
+    minutes after the agent reported it up can wait this long for its link.
+    The agent now also listens to Neutron's port deletion notifications, so
+    each agent has one more message queue.
