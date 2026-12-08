@@ -228,14 +228,45 @@ class TestEswitchAgent(base.BaseTestCase):
         self.agent.eswitch.get_plugged_vnics.return_value = {}
         self.agent.eswitch.find_port_id_by_pci.return_value = None
 
-    def test_treat_devices_added_returns_true_for_missing_device(self):
+    def test_treat_devices_added_details_failure_retries_devices(self):
+        # Only these devices are tried again, rather than every device of
+        # the host in a resync.
         attrs = {'get_devices_details_list.side_effect': Exception()}
         self.agent.plugin_rpc.configure_mock(**attrs)
-        with mock.patch('networking_mlnx.plugins.ml2.drivers.mlnx.agent.'
-                        'mlnx_eswitch_neutron_agent.EswitchManager.'
-                        'get_vnics',
-                        return_value=[]):
-            self.assertTrue(self.agent.treat_devices_added_or_updated([{}]))
+        self.assertFalse(self.agent.treat_devices_added_or_updated(
+            {self.VNIC_PORT_1, self.VNIC_PORT_2}))
+        self.assertEqual({self.VNIC_PORT_1, self.VNIC_PORT_2},
+                         self.agent.updated_ports)
+        self.agent.plugin_rpc.update_device_up.assert_not_called()
+
+    def _device_details(self, *vnics):
+        return [{'device': mac, 'port_id': 'port-%s' % mac,
+                 'profile': {'pci_slot': pci_slot},
+                 'network_id': 'net-id', 'network_type': 'vlan',
+                 'physical_network': 'physnet', 'segmentation_id': 4,
+                 'admin_state_up': True}
+                for mac, pci_slot in vnics]
+
+    def test_treat_devices_added_device_up_failure_retries_device(self):
+        self.agent.plugin_rpc.get_devices_details_list.return_value = (
+            self._device_details(self.VNIC_PORT_1, self.VNIC_PORT_2))
+        self.agent.plugin_rpc.update_device_up.side_effect = [Exception,
+                                                              None]
+        with mock.patch.object(self.agent, 'treat_vif_port'):
+            self.assertFalse(self.agent.treat_devices_added_or_updated(
+                [self.VNIC_PORT_1, self.VNIC_PORT_2]))
+        # The other device is still reported.
+        self.assertEqual(
+            2, self.agent.plugin_rpc.update_device_up.call_count)
+        self.assertEqual({self.VNIC_PORT_1}, self.agent.updated_ports)
+
+    def test_treat_devices_added_device_down_failure_retries_device(self):
+        self.agent.plugin_rpc.get_devices_details_list.return_value = [
+            {'device': self.VNIC_PORT_1[0]}]
+        self.agent.plugin_rpc.update_device_down.side_effect = Exception
+        self.assertFalse(self.agent.treat_devices_added_or_updated(
+            [self.VNIC_PORT_1]))
+        self.assertEqual({self.VNIC_PORT_1}, self.agent.updated_ports)
 
     def _mock_treat_devices_added_updated(self, details, func_name):
         """Mock treat devices added.
@@ -862,19 +893,16 @@ class TestEswitchAgent(base.BaseTestCase):
         self.assertNotIn(pci_slot, self.agent.link_states)
 
     def test_treat_devices_added_failure_does_not_report_port_up(self):
-        details = [{'device': mac, 'port_id': 'port-%s' % mac,
-                    'profile': {'pci_slot': pci_slot},
-                    'network_id': 'net-id', 'network_type': 'vlan',
-                    'physical_network': 'physnet', 'segmentation_id': 4,
-                    'admin_state_up': True}
-                   for mac, pci_slot in (self.VNIC_PORT_1, self.VNIC_PORT_2)]
-        self.agent.plugin_rpc.get_devices_details_list.return_value = details
+        self.agent.plugin_rpc.get_devices_details_list.return_value = (
+            self._device_details(self.VNIC_PORT_1, self.VNIC_PORT_2))
         self.agent.link_states[self.VNIC_PORT_1[1]] = (
             self.VNIC_PORT_1[0], True)
         with mock.patch.object(self.agent, 'treat_vif_port',
                                side_effect=[Exception, None]):
-            self.assertTrue(self.agent.treat_devices_added_or_updated(
+            self.assertFalse(self.agent.treat_devices_added_or_updated(
                 [self.VNIC_PORT_1, self.VNIC_PORT_2]))
+        # Only the device that failed is tried again.
+        self.assertEqual({self.VNIC_PORT_1}, self.agent.updated_ports)
         self.agent.plugin_rpc.update_device_up.assert_called_once_with(
             self.agent.context, self.VNIC_PORT_2[0], self.agent.agent_id,
             self.agent.conf.host)

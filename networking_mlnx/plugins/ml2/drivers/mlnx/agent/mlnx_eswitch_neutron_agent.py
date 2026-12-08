@@ -579,6 +579,11 @@ class MlnxEswitchNeutronAgent(object):
             LOG.debug("No port %s defined on agent.", port_id)
 
     def treat_devices_added_or_updated(self, devices):
+        """Configure added or updated devices and report their ports
+
+        :return: False: a device that fails is processed again at the next
+                 iteration, without a resync
+        """
         try:
             macs = [mac for mac, _ in devices]
             devs_details_list = self.plugin_rpc.get_devices_details_list(
@@ -587,18 +592,20 @@ class MlnxEswitchNeutronAgent(object):
                 self.agent_id,
                 self.conf.host)
         except Exception as e:
-            LOG.debug("Unable to get device details for devices "
-                      "%(devices)s: due to %(exc)s",
-                      {'devices': devices, 'exc': e})
-            # resync is needed
-            return True
+            # Try these devices again at the next iteration, rather than
+            # resync every device of the host, which would ask the server
+            # for all of them while it may already be overloaded.
+            LOG.warning("Unable to get device details for devices "
+                        "%(devices)s, trying again: %(exc)s",
+                        {'devices': devices, 'exc': e})
+            self._retry_devices(devices)
+            return False
 
         # Set the links of these devices again, once they are configured.
         for _mac, pci_slot in devices:
             self.link_states.pop(pci_slot, None)
 
         pci_slots = dict(devices)
-        resync = False
         for dev_details in devs_details_list:
             device = dev_details['device']
             LOG.info("Adding or updating port with mac %s", device)
@@ -623,11 +630,18 @@ class MlnxEswitchNeutronAgent(object):
                     # Don't report the port up, so that it can't become
                     # ACTIVE, and try again on the next iteration.
                     LOG.exception("Failed to configure port %s", device)
-                    resync = True
+                    self._retry_devices([pair])
                     continue
                 LOG.debug("Setting status for %s to UP", device)
-                self.plugin_rpc.update_device_up(
-                    self.context, device, self.agent_id, self.conf.host)
+                try:
+                    self.plugin_rpc.update_device_up(
+                        self.context, device, self.agent_id, self.conf.host)
+                except Exception:
+                    # Configure and report it again at the next iteration.
+                    LOG.exception("Failed to report port %s up, trying "
+                                  "again", device)
+                    self._retry_devices([pair])
+                    continue
                 if dev_details['admin_state_up']:
                     # The port can only become ACTIVE from now on, so look
                     # for that for the whole window from now. The link of an
@@ -642,11 +656,27 @@ class MlnxEswitchNeutronAgent(object):
                          "on this host", device)
             else:
                 LOG.debug("Setting status for %s to DOWN", device)
-                self.plugin_rpc.update_device_down(
-                    self.context, device, self.agent_id, self.conf.host)
                 LOG.error("Device with mac_address %s not defined "
                           "on Neutron Plugin", device)
-        return resync
+                try:
+                    self.plugin_rpc.update_device_down(
+                        self.context, device, self.agent_id, self.conf.host)
+                except Exception:
+                    LOG.exception("Failed to report port %s down, trying "
+                                  "again", device)
+                    self._retry_devices([pair])
+        return False
+
+    def _retry_devices(self, devices):
+        """Process devices again at the next iteration, if still attached
+
+        :param devices: (mac, pci_slot) pairs
+        """
+        # Not with add_port_update(), which would cache eswitchd's mac as
+        # Neutron's.
+        with self._updated_ports_lock:
+            self.updated_ports.update(
+                device for device in devices if device[1] is not None)
 
     def treat_devices_removed(self, devices):
         resync = False

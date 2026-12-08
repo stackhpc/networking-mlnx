@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    When ``neutron-mlnx-agent`` fails to get the details of attached virtual
+    functions from the Neutron server, to configure one, or to report its
+    port up or down, it now tries again with only those virtual functions at
+    the next polling iteration.
+    It used to resynchronise every virtual function of its host, asking the
+    server for all of them and reporting all their ports up again, which
+    added to the load of a server that was already timing out. A failure to
+    report one port up no longer keeps the agent from reporting the others.
