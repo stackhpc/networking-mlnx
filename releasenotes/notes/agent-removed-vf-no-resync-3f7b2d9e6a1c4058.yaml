@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    ``neutron-mlnx-agent`` no longer resynchronises every virtual function of
+    its host on every polling iteration, indefinitely, after a virtual
+    function that it hadn't configured is detached, for example one whose
+    port isn't defined in Neutron. Each resynchronisation asked the Neutron
+    server for the details of all the host's virtual functions and reported
+    all their ports up again. When reporting a removed virtual function's
+    port down fails, the agent now tries again with only that virtual
+    function at the next polling iteration.

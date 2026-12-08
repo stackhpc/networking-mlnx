@@ -356,6 +356,11 @@ class MlnxEswitchNeutronAgent(object):
             'start_flag': True}
         # Stores port update notifications for processing in main rpc loop
         self.updated_ports = set()
+        # The IDs of the ports that couldn't be reported down, by their
+        # removed device, as a (mac, pci_slot) pair, to remove again at the
+        # next iteration. The ID is kept, since Nova may meanwhile give the
+        # VF to another port, which the agent then configures on it.
+        self._removed_retry = {}
         # The RPC callbacks run in their own threads, so guard the hand-over
         # of updated_ports to the main loop.
         self._updated_ports_lock = threading.Lock()
@@ -542,6 +547,10 @@ class MlnxEswitchNeutronAgent(object):
             port_info['added'] = cur_ports - previous['current']
             port_info['removed'] = previous['current'] - cur_ports
             port_info['updated'] = updated_ports & cur_ports
+        # Unless they have been attached again.
+        for device in set(self._removed_retry) & cur_ports:
+            del self._removed_retry[device]
+        port_info['removed'] |= set(self._removed_retry)
         return port_info
 
     def process_network_ports(self, port_info):
@@ -679,7 +688,11 @@ class MlnxEswitchNeutronAgent(object):
                 device for device in devices if device[1] is not None)
 
     def treat_devices_removed(self, devices):
-        resync = False
+        """Report the ports of removed devices down, and release them
+
+        :return: False: a device that fails is removed again at the next
+                 iteration, without a resync
+        """
         for mac, pci_slot in devices:
             LOG.info("Removing device with mac_address %s", mac)
             if (mac, pci_slot) in self.get_inactive_binding_devices():
@@ -690,24 +703,43 @@ class MlnxEswitchNeutronAgent(object):
                     LOG.info("Device with mac_address %s had no active "
                              "binding on this host", mac)
                     continue
+            configured_port_id = self.eswitch.find_port_id_by_pci(pci_slot)
+            port_id = (self._removed_retry.pop((mac, pci_slot), None) or
+                       configured_port_id)
+            if port_id is None:
+                # The agent didn't configure the VF, for example because its
+                # port isn't defined in Neutron, or the agent couldn't get its
+                # details, so it has nothing to report or release. A resync
+                # would remove it again, and fail, on every iteration.
+                LOG.info("Device with mac_address %s wasn't configured by "
+                         "this agent", mac)
+                continue
             try:
-                port_id = self.eswitch.get_port_id_by_pci(pci_slot)
                 dev_details = self.plugin_rpc.update_device_down(self.context,
                                                                  port_id,
                                                                  self.agent_id,
                                                                  self.conf.host
                                                                  )
             except Exception as e:
-                LOG.debug("Removing port failed for device %(mac)s "
-                          "due to %(exc)s", {'mac': mac, 'exc': e})
-                resync = True
+                # Try again with only this device at the next iteration,
+                # rather than resync every device of the host.
+                LOG.warning("Failed to report port %(port)s of device "
+                            "%(mac)s down, trying again: %(exc)s",
+                            {'port': port_id, 'mac': mac, 'exc': e})
+                self._removed_retry[(mac, pci_slot)] = port_id
                 continue
             if dev_details['exists']:
                 LOG.info("Port %s updated.", (mac, pci_slot))
             else:
                 LOG.debug("Device %s not defined on plugin", (mac, pci_slot))
+            if configured_port_id != port_id:
+                # The VF has been given to another port since the removal was
+                # first tried, so keep that port's configuration.
+                LOG.info("VF %(pci)s now has port %(port)s, not releasing it",
+                         {'pci': pci_slot, 'port': configured_port_id})
+                continue
             self.eswitch.port_release(pci_slot)
-        return resync
+        return False
 
     def _get_ports_check_reason(self, vnics, now):
         """Return why the ports bound to this host must be checked now

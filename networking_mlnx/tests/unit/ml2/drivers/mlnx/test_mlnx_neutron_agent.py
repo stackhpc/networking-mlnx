@@ -328,13 +328,86 @@ class TestEswitchAgent(base.BaseTestCase):
         self.assertTrue(dev_up)
         self.assertFalse(dev_down)
 
-    def test_treat_devices_removed_returns_true_for_missing_device(self):
+    def test_treat_devices_removed_device_down_failure_retries_device(self):
+        self.agent.eswitch.find_port_id_by_pci.return_value = 'port-id'
         with mock.patch.object(self.agent.plugin_rpc, 'update_device_down',
                                side_effect=Exception()):
-            self.assertTrue(self.agent.treat_devices_removed(
+            self.assertFalse(self.agent.treat_devices_removed(
                 set([self.VNIC_PORT_1])))
+        self.agent.eswitch.port_release.assert_not_called()
+        previous = dict(current={self.VNIC_PORT_2}, added=set(),
+                        removed={self.VNIC_PORT_1}, updated=set())
+        port_info = self._mock_scan_ports({self.VNIC_PORT_2}, previous,
+                                          set())
+        self.assertEqual({self.VNIC_PORT_1}, port_info['removed'])
+        self.agent.plugin_rpc.update_device_down.return_value = {
+            'exists': True}
+        self.agent.treat_devices_removed(port_info['removed'])
+        self.agent.eswitch.port_release.assert_called_once_with(
+            self.VNIC_PORT_1[1])
+        # Only once.
+        port_info = self._mock_scan_ports({self.VNIC_PORT_2}, port_info,
+                                          set())
+        self.assertEqual(set(), port_info['removed'])
+
+    def test_removed_retry_keeps_new_port_of_vf(self):
+        # The removal of the VF's old port fails, and Nova gives the VF to
+        # another port before it is tried again.
+        old = self.VNIC_PORT_1
+        new = (self.VNIC_PORT_2[0], self.VNIC_PORT_1[1])
+        self.agent.eswitch.find_port_id_by_pci.return_value = 'port-old'
+        self.agent.plugin_rpc.update_device_down.side_effect = Exception
+        self.agent.treat_devices_removed({old})
+        self.agent.eswitch.find_port_id_by_pci.return_value = 'port-new'
+        self.agent.plugin_rpc.update_device_down.side_effect = None
+        self.agent.plugin_rpc.update_device_down.return_value = {
+            'exists': True}
+        previous = dict(current={new}, added=set(), removed={old},
+                        updated=set())
+        port_info = self._mock_scan_ports({new}, previous, set())
+        self.assertEqual({old}, port_info['removed'])
+        self.agent.treat_devices_removed(port_info['removed'])
+        self.agent.plugin_rpc.update_device_down.assert_called_with(
+            self.agent.context, 'port-old', self.agent.agent_id,
+            self.agent.conf.host)
+        self.agent.eswitch.port_release.assert_not_called()
+        self.assertEqual({}, self.agent._removed_retry)
+
+    def test_removed_retry_dropped_when_attached_again(self):
+        self.agent._removed_retry = {self.VNIC_PORT_1: 'port-id'}
+        previous = dict(current={self.VNIC_PORT_1}, added=set(),
+                        removed=set(), updated=set())
+        port_info = self._mock_scan_ports({self.VNIC_PORT_1}, previous,
+                                          set())
+        self.assertEqual(set(), port_info['removed'])
+
+    def test_treat_devices_removed_unconfigured_device(self):
+        # For example a VF whose port isn't defined in Neutron.
+        self.assertFalse(self.agent.treat_devices_removed(
+            {self.VNIC_PORT_1}))
+        self.agent.plugin_rpc.update_device_down.assert_not_called()
+        self.agent.eswitch.port_release.assert_not_called()
+
+    def test_removed_unconfigured_device_does_not_resync_forever(self):
+        # The agent got no details for the VF, which was then detached.
+        empty = dict(current=set(), added=set(), removed=set(),
+                     updated=set())
+        self.agent.plugin_rpc.get_devices_details_list.side_effect = (
+            Exception)
+        port_info = self._mock_scan_ports(
+            {self.VNIC_PORT_1}, empty, set(), sync=True)
+        self.assertFalse(self.agent.process_network_ports(port_info))
+        self.agent.plugin_rpc.get_devices_details_list.side_effect = None
+        port_info = self._mock_scan_ports(set(), port_info,
+                                          self.agent.updated_ports)
+        self.assertEqual({self.VNIC_PORT_1}, port_info['removed'])
+        self.assertFalse(self.agent.process_network_ports(port_info))
+        port_info = self._mock_scan_ports(set(), port_info, set())
+        self.assertFalse(self.agent._port_info_has_changes(port_info))
+        self.agent.plugin_rpc.update_device_down.assert_not_called()
 
     def test_treat_devices_removed_releases_port(self):
+        self.agent.eswitch.find_port_id_by_pci.return_value = 'port-id'
         details = dict(exists=False)
         with mock.patch.object(self.agent.plugin_rpc, 'update_device_down',
                                return_value=details):
