@@ -221,7 +221,7 @@ class MlnxMechanismIbPortTestCase(MlnxMechanismBaseTestCase,
             self.driver.update_port_precommit(_context)
         self.assertIsNotNone(_context.current.get('extra_dhcp_opts'))
 
-    def _get_unbind_context(self, extra_dhcp_opts):
+    def _get_unbind_context(self, extra_dhcp_opts, segments=None):
         original_context = {'id': uuidutils.generate_uuid(),
                             'binding:host_id': 'host1'}
         current_context = {'id': uuidutils.generate_uuid(),
@@ -232,13 +232,13 @@ class MlnxMechanismIbPortTestCase(MlnxMechanismBaseTestCase,
                            'extra_dhcp_opts': extra_dhcp_opts}
         return FakeContext(self.AGENT_TYPE,
                            self.AGENTS,
-                           [],
+                           segments or [],
                            portbindings.VNIC_DIRECT,
                            original=original_context,
                            current=current_context)
 
-    def _unbind(self, extra_dhcp_opts):
-        _context = self._get_unbind_context(extra_dhcp_opts)
+    def _unbind(self, extra_dhcp_opts, segments=None):
+        _context = self._get_unbind_context(extra_dhcp_opts, segments)
         with mock.patch('neutron_lib.plugins.directory.get_plugin') as gp:
             self.driver.update_port_precommit(_context)
         update = gp.return_value._update_extra_dhcp_opts_on_port
@@ -370,8 +370,9 @@ class MlnxMechanismIbPortTestCase(MlnxMechanismBaseTestCase,
         update.assert_not_called()
         self.assertEqual([opt], opts)
 
-    def _get_binding_context(self, host='host1', original_host=None):
-        _context = self._get_context()
+    def _get_binding_context(self, host='host1', original_host=None,
+                             segments=None):
+        _context = self._get_context(segments=segments)
         _context.current['binding:host_id'] = host
         _context.current['status'] = 'DOWN'
         _context.original['binding:host_id'] = original_host
@@ -396,6 +397,61 @@ class MlnxMechanismIbPortTestCase(MlnxMechanismBaseTestCase,
         with mock.patch('neutron_lib.plugins.directory.get_plugin'):
             self.driver.update_port_precommit(_context)
         add_block.assert_not_called()
+
+    FLAT_SEGMENT = {api.ID: 'flat_segment_id',
+                    'network_id': 'fake_network_id',
+                    api.NETWORK_TYPE: constants.TYPE_FLAT,
+                    api.PHYSICAL_NETWORK: 'fake_physical_network',
+                    api.SEGMENTATION_ID: None}
+
+    def _sync_only_other_physnet(self):
+        # mlnx_infiniband binds ports on physical networks that
+        # mlnx_sdn_assist doesn't sync, such as flat ones.
+        self.conf.set_override('physical_networks',
+                               ['other_physical_network'], 'sdn')
+
+    def test_precommit_client_id_on_unsynced_physnet(self):
+        self._sync_only_other_physnet()
+        _context = self._get_context(segments=[dict(self.FLAT_SEGMENT)])
+        with mock.patch('neutron_lib.plugins.directory.get_plugin') as gp:
+            self.driver.update_port_precommit(_context)
+        gp.return_value._update_extra_dhcp_opts_on_port.assert_called_once()
+        self.assertEqual(self.driver._gen_client_id_opt(_context.current),
+                         _context.current['extra_dhcp_opts'])
+
+    def test_precommit_unbind_removes_client_id_on_unsynced_physnet(self):
+        self._sync_only_other_physnet()
+        client_id_opt = self.driver._gen_client_id_opt(
+            {'mac_address': '01:23:45:67:89:ab'})[0]
+        opts = self._unbind([dict(client_id_opt)],
+                            segments=[dict(self.FLAT_SEGMENT)])
+        self.assertEqual([dict(client_id_opt, opt_value=None)], opts)
+
+    def test_precommit_client_id_on_network_with_unsynced_segment(self):
+        # Without SDN sync a network can mix physical networks; one
+        # segment that the agent can bind is enough.
+        self.conf.set_override('sync_enabled', False, 'sdn')
+        self.conf.set_override('physical_networks',
+                               ['fake_physical_network'], 'sdn')
+        _context = self._get_context()
+        _context.network.network_segments.insert(0, self.GENEVE_SEGMENT)
+        with mock.patch('neutron_lib.plugins.directory.get_plugin') as gp:
+            self.driver.update_port_precommit(_context)
+        gp.return_value._update_extra_dhcp_opts_on_port.assert_called_once()
+        self.assertEqual(self.driver._gen_client_id_opt(_context.current),
+                         _context.current['extra_dhcp_opts'])
+
+    @mock.patch.object(provisioning_blocks, 'add_provisioning_component')
+    def test_precommit_new_host_blocks_port_on_unsynced_physnet(self,
+                                                                add_block):
+        self._sync_only_other_physnet()
+        _context = self._get_binding_context(
+            segments=[dict(self.FLAT_SEGMENT)])
+        with mock.patch('neutron_lib.plugins.directory.get_plugin'):
+            self.driver.update_port_precommit(_context)
+        add_block.assert_called_once_with(
+            _context.plugin_context, _context.current['id'], mock.ANY,
+            provisioning_blocks.L2_AGENT_ENTITY)
 
 
 class MlnxMechanismPkeyTestCase(MlnxMechanismBaseTestCase):
