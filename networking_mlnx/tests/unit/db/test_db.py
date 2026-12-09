@@ -301,6 +301,22 @@ class DbTestCase(testlib_api.SqlTestCaseLight):
         self.assertFalse(self._test_retry_due(5, 70, delays))
         self.assertTrue(self._test_retry_due(5, 130, delays))
 
+    def test_is_retry_due(self):
+        # The same cases as test_get_oldest_valid_pending_row_retry_due,
+        # which the claimed row is checked against once it is locked.
+        delays = [30, 60, 120]
+        now = datetime(2026, 1, 1)
+        for retry_count, seconds_ago, due in (
+                (0, 0, True), (1, 0, False), (1, 40, True), (2, 40, False),
+                (2, 70, True), (3, 70, False), (3, 130, True),
+                (5, 70, False), (5, 130, True)):
+            row = sdn_journal_db.SdnJournal(
+                retry_count=retry_count,
+                last_retried=now - timedelta(seconds=seconds_ago))
+            self.assertEqual(due, db._is_retry_due(row, now, delays),
+                             (retry_count, seconds_ago))
+            self.assertTrue(db._is_retry_due(row, now, ()))
+
     def test_get_all_monitoring_db_row_by_oldest_order(self):
         db.create_pending_row(self.db_context, *self.UPDATE_ROW)
         db.create_pending_row(self.db_context, *self.UPDATE_ROW)
@@ -331,6 +347,92 @@ class DbTestCase(testlib_api.SqlTestCaseLight):
             self.assertIsNotNone(row)
 
         self.assertEqual(2, update_mock.call_count)
+
+    def _claim_after_read(self, row_ids):
+        """Have another journal worker claim rows once they have been read
+
+        :returns: the patched _get_pending_row_ids()
+        """
+        get_row_ids = db._get_pending_row_ids
+
+        def read_then_claim(*args, **kwargs):
+            read = get_row_ids(*args, **kwargs)
+            for row in db.get_all_db_rows(self.db_context):
+                if row.id in row_ids and row.state == sdn_const.PENDING:
+                    row.state = sdn_const.PROCESSING
+                    self._update_row(row)
+            return read
+
+        return mock.patch.object(db, '_get_pending_row_ids',
+                                 side_effect=read_then_claim)
+
+    def _create_rows_in_order(self, count):
+        """Create pending rows of different objects, oldest first"""
+        for i in range(count):
+            row = list(self.UPDATE_ROW)
+            row[1] = 'id%d' % i
+            db.create_pending_row(self.db_context, *row)
+        rows = sorted(db.get_all_db_rows(self.db_context),
+                      key=lambda row: row.object_uuid)
+        for i, row in enumerate(rows):
+            row.last_retried -= timedelta(minutes=count - i)
+            self._update_row(row)
+        return [row.id for row in rows]
+
+    def test_get_oldest_valid_pending_row_skips_claimed_row(self):
+        older, newer = self._create_rows_in_order(2)
+        validate = mock.Mock(return_value=True)
+        with self._claim_after_read({older}):
+            row, valid = db.get_oldest_valid_pending_db_row_with_lock(
+                self.db_context, validate)
+        self.assertEqual(newer, row.id)
+        self.assertTrue(valid)
+        # Only the row that it claimed was validated.
+        validate.assert_called_once_with(self.db_context, row)
+
+    def test_get_oldest_valid_pending_row_all_claimed(self):
+        row_ids = self._create_rows_in_order(2)
+        validate = mock.Mock(return_value=True)
+        with self._claim_after_read(set(row_ids)) as read:
+            row, valid = db.get_oldest_valid_pending_db_row_with_lock(
+                self.db_context, validate, exclude_ids=['other'])
+        self.assertIsNone(row)
+        self.assertFalse(valid)
+        validate.assert_not_called()
+        # It read again, without the rows that it failed to claim.
+        self.assertEqual(2, read.call_count)
+        self.assertEqual(set(row_ids) | {'other'},
+                         read.call_args_list[1][0][1])
+
+    def test_get_oldest_valid_pending_row_retry_no_longer_due(self):
+        # Another worker sent the row, which failed and is pending again,
+        # since it was read, so its retry isn't due.
+        row_id, = self._create_rows_in_order(1)
+        get_row_ids = db._get_pending_row_ids
+
+        def read_then_retry(*args, **kwargs):
+            read = get_row_ids(*args, **kwargs)
+            self._set_retry(self.db_context, 1, 0)
+            return read
+
+        validate = mock.Mock(return_value=True)
+        with mock.patch.object(db, '_get_pending_row_ids',
+                               side_effect=read_then_retry):
+            row, _ = db.get_oldest_valid_pending_db_row_with_lock(
+                self.db_context, validate, retry_delays=[30])
+        self.assertIsNone(row)
+        validate.assert_not_called()
+        self.assertEqual(sdn_const.PENDING,
+                         db.get_row(self.db_context, row_id).state)
+
+    def test_get_pending_row_ids_reads_without_locking(self):
+        # A locking read of a range of rows would lock the gaps that ML2
+        # records new rows in.
+        db.create_pending_row(self.db_context, *self.UPDATE_ROW)
+        with mock.patch('sqlalchemy.orm.Query.with_for_update') as lock:
+            row_ids = db._get_pending_row_ids(self.db_context, (), ())
+        self.assertEqual(1, len(row_ids))
+        lock.assert_not_called()
 
     def _test_delete_rows_by_state_and_time(self, last_retried, row_retention,
                                             state, expected_rows):

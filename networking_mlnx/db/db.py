@@ -280,36 +280,77 @@ def _retry_due(now, retry_delays):
     return or_(*clauses)
 
 
-def _get_row_with_lock(session, exclude_ids=(), retry_delays=()):
+# How many of the oldest pending rows to read at a time. The journal
+# workers of other hosts may claim some of them meanwhile.
+_PENDING_CANDIDATES = 20
+
+
+def _pending_query(session, retry_delays):
     query = session.query(sdn_journal_db.SdnJournal).filter_by(
         state=sdn_const.PENDING)
-    if exclude_ids:
-        query = query.filter(
-            ~sdn_journal_db.SdnJournal.id.in_(exclude_ids))
     if retry_delays:
         now = session.execute(func.now()).scalar()
         query = query.filter(_retry_due(now, retry_delays))
-    row = query.order_by(
-        asc(sdn_journal_db.SdnJournal.last_retried)).with_for_update(
-    ).first()
-    return row
+    return query
+
+
+@db_api.CONTEXT_READER
+def _get_pending_row_ids(context, exclude_ids, retry_delays):
+    """Return the IDs of the oldest pending rows, without locking them"""
+    query = _pending_query(context.session, retry_delays)
+    if exclude_ids:
+        query = query.filter(
+            ~sdn_journal_db.SdnJournal.id.in_(exclude_ids))
+    return [row_id for row_id, in query.with_entities(
+        sdn_journal_db.SdnJournal.id).order_by(
+        asc(sdn_journal_db.SdnJournal.last_retried)).limit(
+        _PENDING_CANDIDATES)]
 
 
 # Retry deadlock exception for Galera DB.
 # If two (or more) different threads call this method at the same time, they
 # might both succeed in changing the same row to pending, but at least one
 # of them will get a deadlock from Galera and will have to retry the operation.
+def _is_retry_due(row, now, retry_delays):
+    """Whether a row has no retries or its retry is due; see _retry_due"""
+    if not retry_delays or not row.retry_count:
+        return True
+    delay = retry_delays[min(row.retry_count, len(retry_delays)) - 1]
+    return row.last_retried <= now - datetime.timedelta(seconds=delay)
+
+
 @db_api.retry_if_session_inactive()
 @db_api.CONTEXT_WRITER
-def get_oldest_pending_db_row_with_lock(context, exclude_ids=()):
-    row = _get_row_with_lock(context.session, exclude_ids)
-    if row:
+def _claim_pending_row(context, row_id, validate, retry_delays):
+    """Lock a pending row by its ID, and mark it processing if it's valid
+
+    :returns: the row and the result of validate(context, row), or None
+              and False if the row is no longer pending or its retry isn't
+              due, because another journal worker has claimed it since it
+              was read
+    """
+    # Lock by the primary key alone, and check the rest once it is locked,
+    # so that the database can't choose to lock a range of another index.
+    row = context.session.query(sdn_journal_db.SdnJournal).filter_by(
+        id=row_id).with_for_update().one_or_none()
+    if row is None or row.state != sdn_const.PENDING:
+        return None, False
+    if retry_delays:
+        now = context.session.execute(func.now()).scalar()
+        if not _is_retry_due(row, now, retry_delays):
+            return None, False
+    valid = validate(context, row)
+    if valid:
         _update_db_row_state(context.session, row, sdn_const.PROCESSING)
+    return row, valid
+
+
+def get_oldest_pending_db_row_with_lock(context, exclude_ids=()):
+    row, _ = get_oldest_valid_pending_db_row_with_lock(
+        context, lambda context, row: True, exclude_ids)
     return row
 
 
-@db_api.retry_if_session_inactive()
-@db_api.CONTEXT_WRITER
 def get_oldest_valid_pending_db_row_with_lock(context, validate,
                                               exclude_ids=(),
                                               retry_delays=()):
@@ -320,14 +361,25 @@ def get_oldest_valid_pending_db_row_with_lock(context, validate,
     left unchanged, so that it isn't rewritten on every sync. validate()
     runs while the row is locked. Rows whose retry isn't due yet, as given
     by retry_delays (see _retry_due), are not considered.
+
+    The oldest pending rows are read without locking them, and then locked
+    one by one by their ID, which locks only that row. Locking them with
+    the read would lock every row and gap that it reads, of the table or
+    of the state index, until the transaction ends, and ML2 records rows,
+    while it binds and deletes ports, in the gaps after the pending rows.
     """
-    row = _get_row_with_lock(context.session, exclude_ids, retry_delays)
-    if not row:
-        return None, False
-    valid = validate(context, row)
-    if valid:
-        _update_db_row_state(context.session, row, sdn_const.PROCESSING)
-    return row, valid
+    exclude_ids = set(exclude_ids)
+    while True:
+        row_ids = _get_pending_row_ids(context, exclude_ids, retry_delays)
+        if not row_ids:
+            return None, False
+        for row_id in row_ids:
+            row, valid = _claim_pending_row(context, row_id, validate,
+                                            retry_delays)
+            if row is not None:
+                return row, valid
+            # Another journal worker has claimed it.
+            exclude_ids.add(row_id)
 
 
 @db_api.retry_if_session_inactive()

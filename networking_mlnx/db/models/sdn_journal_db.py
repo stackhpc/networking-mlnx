@@ -25,6 +25,17 @@ class SdnJournal(model_base.BASEV2, model_base.HasId):
         sa.UniqueConstraint(
             'object_uuid', 'seqnum',
             name='uniq_sdn_journal0object_uuid0seqnum'),
+        # So that finding the oldest pending row, and the unfinished rows
+        # that a row has to wait for, reads only the rows in that state,
+        # rather than the whole table, which keeps the completed rows for
+        # [sdn] completed_rows_retention and the failed ones until an
+        # operator deals with them. The journal worker reads it without
+        # locking: a locking read of a range of it would also lock the gaps
+        # that ML2 inserts new rows into, until the transaction ended. See
+        # db.get_oldest_valid_pending_db_row_with_lock(). The maintenance
+        # task's cleanup does lock a range of it, but only briefly.
+        sa.Index('ix_sdn_journal_state_last_retried', 'state',
+                 'last_retried'),
         model_base.BASEV2.__table_args__
     )
 
