@@ -129,6 +129,68 @@ class TestGuidOrdering(SdnJournalTestBase):
             self._port_data(client_id=CLIENT_ID),
             self._port_data(client_id=CLIENT_ID[:-2] + '99')))
 
+    @db_api.CONTEXT_WRITER
+    def _clear_guid(self, context, row):
+        # As for a row recorded before the column was added, or by a server
+        # not yet upgraded.
+        row.guid = None
+        context.session.merge(row)
+
+    def test_port_rows_record_guid(self):
+        row = self._record(sdn_const.POST, self._port_data(mac=MAC.upper()))
+        self.assertEqual(MAC, row.guid)
+        row = self._record(sdn_const.DELETE,
+                           self._port_data(client_id=CLIENT_ID.upper()))
+        self.assertEqual(CLIENT_ID, row.guid)
+        network_id = uuidutils.generate_uuid()
+        db.create_pending_row(self.context, sdn_const.NETWORK, network_id,
+                              sdn_const.POST, {'id': network_id})
+        self.assertIsNone(db.get_rows(self.context,
+                                      object_uuid=network_id)[0].guid)
+
+    def test_long_client_id_is_read_from_data(self):
+        client_id = 'ff:' * 100 + '01'
+        delete = self._record(sdn_const.DELETE,
+                              self._port_data(client_id=client_id),
+                              sdn_const.MONITORING)
+        self.assertIsNone(delete.guid)
+        post = self._record(sdn_const.POST,
+                            self._port_data(client_id=client_id))
+        self.assertIsNone(post.guid)
+        self.assertFalse(dependency_validations.validate(self.context, post))
+
+    def test_port_row_without_dict_data_has_no_guid(self):
+        port_id = uuidutils.generate_uuid()
+        db.create_pending_row(self.context, sdn_const.PORT, port_id,
+                              sdn_const.DELETE, None)
+        self.assertIsNone(db.get_rows(self.context,
+                                      object_uuid=port_id)[0].guid)
+
+    def test_post_waits_for_delete_recorded_without_guid(self):
+        self._record(sdn_const.DELETE, self._port_data(client_id=CLIENT_ID),
+                     sdn_const.MONITORING)
+        self._clear_guid(self.context, self._rows()[0])
+        post = self._record(sdn_const.POST,
+                            self._port_data(client_id=CLIENT_ID))
+        self.assertFalse(dependency_validations.validate(self.context, post))
+        # And a POST recorded without one waits for a DELETE with one.
+        self._clear_guid(self.context, post)
+        post = db.get_row(self.context, post.id)
+        self.assertIsNone(post.guid)
+        self.assertFalse(dependency_validations.validate(self.context, post))
+
+    def test_same_guid_check_reads_only_rows_that_may_match(self):
+        # The data of rows whose GUID differs isn't read.
+        for i in range(3):
+            self._record(sdn_const.DELETE,
+                         self._port_data(mac='fa:16:3e:00:00:%02x' % i),
+                         sdn_const.MONITORING)
+        post = self._record(sdn_const.POST, self._port_data())
+        with mock.patch.object(db, 'get_port_guid_identity') as identity:
+            self.assertFalse(db.check_for_unfinished_delete_of_same_guid(
+                self.context, post))
+        identity.assert_not_called()
+
     def test_post_does_not_wait_for_finished_delete(self):
         for state in (sdn_const.COMPLETED, sdn_const.FAILED):
             self.assertFalse(self._post_waits(

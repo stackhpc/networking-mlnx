@@ -30,7 +30,8 @@ class CheckJournalStatesTestCase(testlib_api.SqlTestCaseLight):
         # The type that reflection returns for a MySQL or MariaDB enum.
         columns = [{'name': 'id', 'type': sa.String(36)},
                    {'name': 'state', 'type': mysql.ENUM(*states)},
-                   {'name': 'seqnum', 'type': sa.BigInteger()}]
+                   {'name': 'seqnum', 'type': sa.BigInteger()},
+                   {'name': 'guid', 'type': sa.String(255)}]
         with mock.patch.object(sa, 'inspect') as inspect:
             inspect.return_value.get_columns.return_value = columns
             schema.check_journal_states()
@@ -76,6 +77,17 @@ class CheckJournalStatesTestCase(testlib_api.SqlTestCaseLight):
             e = self.assertRaises(schema.JournalSchemaError,
                                   schema.check_journal_states)
         self.assertIn('the sdn_journal table has no seqnum column', str(e))
+
+    def test_missing_guid_column(self):
+        # The schema before the migration that added the GUIDs.
+        columns = [{'name': 'id', 'type': sa.String(36)},
+                   {'name': 'state', 'type': mysql.ENUM(*ALL_STATES)},
+                   {'name': 'seqnum', 'type': sa.BigInteger()}]
+        with mock.patch.object(sa, 'inspect') as inspect:
+            inspect.return_value.get_columns.return_value = columns
+            e = self.assertRaises(schema.JournalSchemaError,
+                                  schema.check_journal_states)
+        self.assertIn('the sdn_journal table has no guid column', str(e))
 
     def test_database_without_enums(self):
         # The unit test database is SQLite, which has no enum type.

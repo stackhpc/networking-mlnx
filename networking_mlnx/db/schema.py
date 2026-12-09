@@ -44,11 +44,14 @@ def check_journal_states():
     if state_type is None:
         raise JournalSchemaError(
             reason=_("the %s table has no state column") % table)
-    # Recording a row sets its sequence number, so without the column
-    # every port and network operation would fail.
-    if not any(col['name'] == 'seqnum' for col in columns):
-        raise JournalSchemaError(
-            reason=_("the %s table has no seqnum column") % table)
+    # Recording a row sets its sequence number, and a port's row its GUID,
+    # so without the columns every port and network operation would fail.
+    names = {col['name'] for col in columns}
+    for column in ('seqnum', 'guid'):
+        if column not in names:
+            raise JournalSchemaError(
+                reason=_("the %(table)s table has no %(column)s column") %
+                {'table': table, 'column': column})
     db_states = getattr(state_type, 'enums', None)
     # Some databases, such as SQLite, have no enum type to check.
     if not db_states:

@@ -36,6 +36,7 @@ class SdnJournal(model_base.BASEV2, model_base.HasId):
         # task's cleanup does lock a range of it, but only briefly.
         sa.Index('ix_sdn_journal_state_last_retried', 'state',
                  'last_retried'),
+        sa.Index('ix_sdn_journal_guid', 'guid'),
         model_base.BASEV2.__table_args__
     )
 
@@ -55,3 +56,8 @@ class SdnJournal(model_base.BASEV2, model_base.HasId):
     # Orders the rows of one object. created_at only has a resolution of a
     # second. NULL for rows recorded before the column was added.
     seqnum = sa.Column(sa.BigInteger, nullable=True)
+    # What identifies a port's GUID on the fabric, from
+    # db.get_port_guid_identity(), so that the rows of ports with the same
+    # GUID can be found without reading every port row's data. NULL for
+    # other rows, and for port rows recorded before the column was added.
+    guid = sa.Column(sa.String(255), nullable=True)

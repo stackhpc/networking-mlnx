@@ -33,6 +33,9 @@ from networking_mlnx.db.models import sdn_maintenance_db
 from networking_mlnx.plugins.ml2.drivers.sdn import constants as sdn_const
 from networking_mlnx.plugins.ml2.drivers.sdn import exceptions as sdn_exc
 
+# The length of the sdn_journal.guid column.
+GUID_LENGTH = 255
+
 # States of operations that the SDN controller may not have finished yet.
 # Operations that depend on them must wait, including while the controller
 # is still running the job for an accepted request (MONITORING).
@@ -174,22 +177,32 @@ def get_port_guid_identity(port):
     return mac.lower() if mac else None
 
 
+def _get_row_guid(row):
+    """Return what identifies the GUID of a port row's port, or None
+
+    From the row's guid column, or for a row recorded without one, before
+    the column was added or by a server not yet upgraded, from its data.
+    """
+    if row.guid is not None:
+        return row.guid
+    return get_port_guid_identity(jsonutils.loads(row.data or '{}'))
+
+
 def _get_port_deletes_with_same_guid(context, row, states, not_newer=False):
-    identity = get_port_guid_identity(jsonutils.loads(row.data or '{}'))
+    identity = _get_row_guid(row)
     if not identity:
         return []
-    query = context.session.query(sdn_journal_db.SdnJournal).filter(
-        sdn_journal_db.SdnJournal.object_type == sdn_const.PORT,
-        sdn_journal_db.SdnJournal.operation == sdn_const.DELETE,
-        sdn_journal_db.SdnJournal.state.in_(states),
-        sdn_journal_db.SdnJournal.object_uuid != row.object_uuid)
+    journal = sdn_journal_db.SdnJournal
+    query = context.session.query(journal).filter(
+        journal.object_type == sdn_const.PORT,
+        journal.operation == sdn_const.DELETE,
+        journal.state.in_(states),
+        journal.object_uuid != row.object_uuid,
+        or_(journal.guid == identity, journal.guid.is_(None)))
     if not_newer:
-        query = query.filter(sdn_journal_db.SdnJournal.created_at <=
+        query = query.filter(journal.created_at <=
                              _get_created_at(context, row))
-    rows = query.all()
-    return [r for r in rows
-            if get_port_guid_identity(jsonutils.loads(r.data or '{}')) ==
-            identity]
+    return [r for r in query if _get_row_guid(r) == identity]
 
 
 @db_api.CONTEXT_READER
@@ -596,7 +609,7 @@ def get_ports_with_same_guid(context, row):
     :returns: a list of dicts with each port's id, status, network_id, and
               host, the host of a binding, or None if it is unbound.
     """
-    identity = get_port_guid_identity(jsonutils.loads(row.data or '{}'))
+    identity = _get_row_guid(row)
     if not identity:
         return []
     # The candidates: ports with the MAC address, which Neutron stores in
@@ -649,6 +662,13 @@ def delete_row(context, row=None, row_id=None):
 @db_api.CONTEXT_WRITER
 def create_pending_row(context, object_type, object_uuid,
                        operation, data):
+    guid = None
+    if object_type == sdn_const.PORT and isinstance(data, dict):
+        guid = get_port_guid_identity(data)
+        if guid and len(guid) > GUID_LENGTH:
+            # A client ID too long for the column. Its data is read
+            # instead, as for rows recorded without a GUID.
+            guid = None
     data = jsonutils.dumps(data)
     # This runs in the transaction that changes the object, so changes to
     # one object get consecutive numbers. If concurrent transactions still
@@ -662,7 +682,8 @@ def create_pending_row(context, object_type, object_uuid,
                                     operation=operation, data=data,
                                     created_at=func.now(),
                                     state=sdn_const.PENDING,
-                                    seqnum=(last_seqnum or 0) + 1)
+                                    seqnum=(last_seqnum or 0) + 1,
+                                    guid=guid)
     context.session.add(row)
 
 
