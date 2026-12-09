@@ -52,13 +52,22 @@ PLUGGED_VNICS_RETRY_INTERVAL = 60
 # within seconds or never, for example when the VF was plugged for another
 # reason.
 PLUGGED_VNIC_MATCH_WINDOW = 600
-# How long to check the ports bound to this host at every polling interval
-# while a VF waits for its port to become ACTIVE, which happens without the
-# agent being told. That covers Nova's default vif_plugging_timeout, and the
-# SDN controller adding the port to its partition key. After that, a VF that
-# still waits, for example because its port is administratively down, is
-# only checked every [AGENT] link_state_resync_interval.
+# How long to keep checking the ports bound to this host while a VF waits
+# for its port to become ACTIVE, which happens without the agent being told.
+# That covers Nova's default vif_plugging_timeout, and the SDN controller
+# adding the port to its partition key. After that, a VF that still waits,
+# for example because its port is administratively down, is only checked
+# every [AGENT] link_state_resync_interval.
 LINK_WAIT_WINDOW = 600
+# During that window, the ports are checked at every polling interval at
+# first, then less often the longer the VF has waited: after a tenth of the
+# time it has waited, so that this adds at most about a tenth to the wait,
+# and at least every LINK_WAIT_MAX_INTERVAL seconds. Each check fetches
+# every direct port bound to the host from the Neutron server, so when many
+# hosts boot instances at once, for example after a rack is added, checking
+# every few seconds throughout each wait loads the server for nothing.
+LINK_WAIT_BACKOFF = 10
+LINK_WAIT_MAX_INTERVAL = 10
 
 # The ways a VF plugged by Nova can match a port, see _match_plug().
 PLUG_FOR_PORT_BOUND_HERE = 'bound-here'
@@ -756,9 +765,17 @@ class MlnxEswitchNeutronAgent(object):
             return "Neutron sent a change to a port"
         if not vnics <= self._checked_vnics:
             return "VFs have been attached or have another GUID"
-        if any(now - since < LINK_WAIT_WINDOW
-               for since in self._waiting_vnics.values()):
-            return "VFs are waiting for their port to be ready"
+        waits = [now - since for since in self._waiting_vnics.values()
+                 if now - since < LINK_WAIT_WINDOW]
+        if waits:
+            interval = min(max(self._polling_interval,
+                               min(waits) / LINK_WAIT_BACKOFF),
+                           LINK_WAIT_MAX_INTERVAL)
+            # Allow for the loop's timing, so that a check due at about the
+            # same time as an iteration isn't put off to the next.
+            since_check = now - self._ports_checked_at
+            if since_check + self._polling_interval / 2.0 >= interval:
+                return "VFs are waiting for their port to be ready"
         if now - self._ports_checked_at >= self._link_state_resync_interval:
             return "[AGENT] link_state_resync_interval has passed"
         return None

@@ -766,6 +766,61 @@ class TestEswitchAgent(base.BaseTestCase):
                                now=2000 + window - 1 + interval)
         self.assertEqual(6, self._rpc_count())
 
+    def _check_times(self, start, end, vnics, ports):
+        """Run the loop every polling interval and say when it checked"""
+        checks = []
+        for now in range(start, end, self.agent._polling_interval):
+            before = self._rpc_count()
+            self._sync_link_states(vnics, ports, now=now)
+            if self._rpc_count() > before:
+                checks.append(now - start)
+        return checks
+
+    def test_sync_link_states_backs_off_while_vf_waits(self):
+        self.agent._polling_interval = 2
+        vnics = [self.VNIC_PORT_1]
+        down = [self._port(self.VNIC_PORT_1, status='DOWN')]
+        window = mlnx_eswitch_neutron_agent.LINK_WAIT_WINDOW
+        checks = self._check_times(1000, 1000 + window, vnics, down)
+        gaps = [b - a for a, b in zip(checks, checks[1:])]
+        # At every polling interval at first.
+        self.assertEqual([0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20],
+                         checks[:11])
+        # Then after about a tenth of the wait so far.
+        for check, gap in zip(checks, gaps):
+            self.assertLessEqual(gap, max(2, check / 10.0 + 2))
+        # And at least every LINK_WAIT_MAX_INTERVAL.
+        self.assertEqual(mlnx_eswitch_neutron_agent.LINK_WAIT_MAX_INTERVAL,
+                         max(gaps))
+        self.assertLess(len(checks), window / 2 / 3)
+
+    def test_sync_link_states_new_vf_checked_at_once_during_backoff(self):
+        self.agent._polling_interval = 2
+        down = [self._port(self.VNIC_PORT_1, status='DOWN'),
+                self._port(self.VNIC_PORT_2, status='DOWN')]
+        self._check_times(1000, 1300, [self.VNIC_PORT_1], down)
+        # A second VF, waiting from now: back to every polling interval.
+        both = [self.VNIC_PORT_1, self.VNIC_PORT_2]
+        self.assertEqual([0, 2, 4, 6], self._check_times(1300, 1308, both,
+                                                         down))
+
+    def test_sync_link_states_no_backoff_with_long_polling_interval(self):
+        self.agent._polling_interval = 30
+        down = [self._port(self.VNIC_PORT_1, status='DOWN')]
+        window = mlnx_eswitch_neutron_agent.LINK_WAIT_WINDOW
+        self.assertEqual(list(range(0, window, 30)), self._check_times(
+            1000, 1000 + window, [self.VNIC_PORT_1], down))
+
+    def test_sync_link_states_port_change_checked_at_once_during_backoff(
+            self):
+        self.agent._polling_interval = 2
+        vnics = [self.VNIC_PORT_1]
+        down = [self._port(self.VNIC_PORT_1, status='DOWN')]
+        checks = self._check_times(1000, 1302, vnics, down)
+        self.assertNotIn(300, checks)
+        self.agent.ports_changed(host='host1')
+        self.assertEqual([0], self._check_times(1302, 1304, vnics, down))
+
     def test_sync_link_states_wait_restarts_when_port_reported_up(self):
         # The agent reported the port up long after the VF was attached, for
         # example because the server timed out.

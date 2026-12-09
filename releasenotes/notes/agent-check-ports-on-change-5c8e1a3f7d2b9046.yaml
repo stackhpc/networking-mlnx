@@ -7,11 +7,11 @@ fixes:
     overload the Neutron RPC workers, so that requests from agents timed
     out. The agent now asks when a virtual function is attached, when
     Neutron notifies it of a change to a port of its host or of one of its
-    virtual functions, including a deletion, and on every polling iteration
-    while a virtual function waits for its port to become ``ACTIVE``, for up
-    to 10 minutes after the agent reports the port up. So virtual functions
-    still get their link within one polling interval of their port becoming
-    ``ACTIVE``.
+    virtual functions, including a deletion, and while a virtual function
+    waits for its port to become ``ACTIVE``, for up
+    to 10 minutes after the agent reports the port up, less often the
+    longer it waits. So virtual functions still get their link soon after
+    their port becomes ``ACTIVE``.
 upgrade:
   - |
     The new ``[AGENT] link_state_resync_interval`` option of

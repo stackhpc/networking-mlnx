@@ -25,10 +25,12 @@ its network's partition key (pkey):
   every polling iteration. It asks the Neutron server for the ports of its
   host when a virtual function is attached, when Neutron notifies it of a
   change to one of these ports, such as a move to another host, an
-  administrative state change or a deletion, and on every iteration while a
-  virtual function waits for its port to become ``ACTIVE``, for up to 10
-  minutes after the agent reports the port up. So enforcement usually lags by
-  up to one interval. Neutron doesn't notify agents of every change, for
+  administrative state change or a deletion, and while a virtual function
+  waits for its port to become ``ACTIVE``, for up to 10 minutes after the
+  agent reports the port up: on every iteration at first, then after a tenth
+  of the time the virtual function has waited, and at least every 10
+  seconds. So enforcement usually lags by up to one interval, and a link is
+  enabled at most about a tenth of its wait, and 10 seconds, late. Neutron doesn't notify agents of every change, for
   example when a port is unbound or set to ``ERROR``, so the agent also asks
   every ``[AGENT] link_state_resync_interval`` seconds, which bounds the lag
   in those cases. If it can't reach the Neutron server, it keeps only the
