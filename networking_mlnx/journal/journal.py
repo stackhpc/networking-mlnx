@@ -15,6 +15,7 @@
 
 import functools
 import re
+import time
 from urllib import parse
 
 from neutron.db import provisioning_blocks
@@ -397,14 +398,31 @@ class SdnJournalWorker(worker.PeriodicWorker):
         :param exit_after_run: for unit tests, stop sending rows at the
                                first that has to wait
         """
-        self._rpc_timed_out = False
-        self._failed_row_ids = set()
+        # IDs of rows that have to wait for another operation, not to fetch
+        # again until a run has sent a row, so that runs that only find
+        # waiting rows end, and the rows behind them are sent.
+        skipped_row_ids = set()
         try:
             context = nl_context.get_admin_context()
-            self._sync_pending_rows(context, exit_after_run)
-            self._sync_progress_rows(context)
-            # Last, so that it can't hold up new rows.
-            self._fail_ports_again(context)
+            while True:
+                # Ask RPC workers again in each run, after a timeout or a
+                # failure in an earlier one.
+                self._rpc_timed_out = False
+                self._failed_row_ids = set()
+                more, sent = self._sync_pending_rows(
+                    context, exit_after_run, skipped_row_ids)
+                # Check the jobs between bounded runs, so that ports become
+                # ACTIVE while many rows are being sent, rather than once
+                # all of them have been.
+                self._sync_progress_rows(context)
+                # Last, so that it can't hold up new rows.
+                self._fail_ports_again(context)
+                if not more:
+                    break
+                if sent:
+                    # The rows that waited may be able to go now, for
+                    # example once the jobs just checked have completed.
+                    skipped_row_ids.clear()
         except Exception:
             # Keep the worker running, to sync again at the next interval.
             LOG.exception("Failed to sync the SDN journal")
@@ -427,13 +445,28 @@ class SdnJournalWorker(worker.PeriodicWorker):
         delays.append(max_delay)
         return delays
 
-    def _sync_pending_rows(self, context, exit_after_run):
-        # IDs of rows that have to wait for another operation. Don't fetch
-        # them again in this run, so that it ends when every remaining row
-        # is waiting, and _sync_progress_rows can check the jobs that they
-        # are waiting for.
-        skipped_row_ids = set()
+    def _sync_pending_rows(self, context, exit_after_run,
+                           skipped_row_ids=None):
+        """Send pending rows, for up to [sdn] sync_timeout seconds
+
+        :param skipped_row_ids: IDs of rows that have to wait, not to fetch
+                                again; rows found to wait are added
+        :returns: whether it stopped because the time was up, so that rows
+                  may be left to send, and whether it sent a row, rather
+                  than only find rows that have to wait
+        """
+        if skipped_row_ids is None:
+            skipped_row_ids = set()
+        # Fetch at least one row, to send or to skip, so that each run gets
+        # further.
+        deadline = time.monotonic() + self._sync_timeout
+        handled = sent = False
         while True:
+            if handled and time.monotonic() >= deadline:
+                LOG.debug("Sent pending rows for %s seconds, checking jobs "
+                          "before sending more", self._sync_timeout)
+                return True, sent
+            handled = True
             LOG.debug("sync_pending_rows operation walking database")
             row, valid = db.get_oldest_valid_pending_db_row_with_lock(
                 context, dependency_validations.validate,
@@ -441,7 +474,7 @@ class SdnJournalWorker(worker.PeriodicWorker):
                 retry_delays=self._retry_delays)
             if not row:
                 LOG.debug("No rows to sync")
-                break
+                return False, sent
 
             if not valid:
                 # The row stays pending, unchanged.
@@ -451,9 +484,11 @@ class SdnJournalWorker(worker.PeriodicWorker):
                           'type': row.object_type,
                           'uuid': row.object_uuid})
                 if exit_after_run:
-                    break
+                    return False, sent
                 skipped_row_ids.add(row.id)
                 continue
+
+            sent = True
 
             if (row.object_type == sdn_const.PORT and
                     row.operation == sdn_const.POST and
@@ -585,7 +620,7 @@ class SdnJournalWorker(worker.PeriodicWorker):
                               "%(type)s %(uuid)s, retrying: %(error)s",
                               log_args)
                     self._retry_row(context, row)
-                    break
+                    return False, sent
                 # The controller rejected the request as invalid. Sending it
                 # again would be rejected again, and would hold up the rows
                 # behind it.
@@ -601,9 +636,8 @@ class SdnJournalWorker(worker.PeriodicWorker):
                            'type': row.object_type,
                            'uuid': row.object_uuid, 'error': e})
                 self._retry_row(context, row)
-                # Break out of the loop and retry with the next
-                # timer interval
-                break
+                # Retry at the next sync.
+                return False, sent
 
     def _retry_row(self, context, row, monitored=False):
         """Count a retry of the row, and fail it after too many

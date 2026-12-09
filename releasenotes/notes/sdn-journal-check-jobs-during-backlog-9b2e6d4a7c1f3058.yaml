@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    The ``mlnx_sdn_assist`` journal now checks the SDN controller's jobs
+    after about every ``[sdn] sync_timeout`` seconds of sending rows, rather
+    than only once it has sent all of them, so that ports become ``ACTIVE``
+    while many ports are created at once, for example while Ironic cleans or
+    deploys many nodes, rather than all together once the journal has
+    caught up. Rows that wait for another operation are checked again once
+    rows have been sent and the jobs checked, rather than only at the next
+    sync.
