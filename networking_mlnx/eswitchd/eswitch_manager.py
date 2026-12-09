@@ -194,8 +194,8 @@ class EmbSwitch(object):
         still has a netdev on the host, for example one that Nova has
         plugged for an instance that it hasn't attached the VF to yet. The
         VFs are passed to the device wrapper in one call, which reads all
-        the admin GUIDs of the port once on ConnectX-3, and each VF's GUID
-        on ConnectX-4 and later.
+        the admin GUIDs of the port once on ConnectX-3, and the GUIDs of all
+        the VFs from one netlink dump on ConnectX-4 and later.
 
         :param pci_slots: VF pci addresses
         :return: dict of the MAC address of each VF, or None, by pci address

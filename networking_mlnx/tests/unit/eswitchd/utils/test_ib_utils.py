@@ -48,21 +48,21 @@ class TestIbUtils(base.TestCase):
         self.assertRaises(exceptions.InvalidGUIDFormatException,
                           self.ib_utils._get_mac_from_guid, "rubbish")
 
-    @mock.patch.object(ib_utils.net_dev_api, "get_vf_guid")
-    def test__get_vfs_ib_mac_netlink(self, get_vf_guid_mock):
-        def mock_call(pf_ifname, vf_idx):
-            guids = ["11:22:33:44:55:66:77:88", "aa:bb:cc:dd:ee:ff:00:11"]
-            return guids[vf_idx]
-        get_vf_guid_mock.side_effect = mock_call
+    @mock.patch.object(ib_utils.net_dev_api, "get_vf_guids")
+    def test__get_vfs_ib_mac_netlink(self, get_vf_guids_mock):
+        get_vf_guids_mock.return_value = {0: "11:22:33:44:55:66:77:88",
+                                          1: "aa:bb:cc:dd:ee:ff:00:11"}
 
         mac_map = self.ib_utils._get_vfs_ib_mac_netdev_api("ib0", [0, 1])
         expected_mac_map = {0: "11:22:33:66:77:88",
                             1: "aa:bb:cc:ff:00:11"}
         self.assertDictEqual(expected_mac_map, mac_map)
+        # One read of the PF for all its VFs.
+        get_vf_guids_mock.assert_called_once_with("ib0", [0, 1])
 
-    @mock.patch.object(ib_utils.net_dev_api, "get_vf_guid",
+    @mock.patch.object(ib_utils.net_dev_api, "get_vf_guids",
                        side_effect=api_exceptions.NetlinkAttrNotFoundError(""))
-    def test__get_vfs_ib_mac_netlink_fail(self, get_vf_guid_mock):
+    def test__get_vfs_ib_mac_netlink_fail(self, get_vf_guids_mock):
         mac_map = self.ib_utils._get_vfs_ib_mac_netdev_api("ib0", [0, 1])
         self.assertIsNone(mac_map)
 
@@ -103,17 +103,17 @@ class TestIbUtils(base.TestCase):
                 'ib0', 'mlx4_0', 1, [3], constants.MLNX4_DEVICE_TYPE)
         self.assertEqual({3: constants.INVALID_MAC}, macs)
 
-    @mock.patch.object(ib_utils.net_dev_api, "get_vf_guid",
-                       return_value="fa:16:3e:00:00:a6:71:17")
-    def test_get_vfs_macs_ib_mlnx5(self, get_vf_guid_mock):
+    @mock.patch.object(ib_utils.net_dev_api, "get_vf_guids",
+                       return_value={3: "fa:16:3e:00:00:a6:71:17"})
+    def test_get_vfs_macs_ib_mlnx5(self, get_vf_guids_mock):
         macs = self.ib_utils.get_vfs_macs_ib(
             'ib0', 'mlx5_0', None, [3], constants.MLNX5_DEVICE_TYPE)
         self.assertEqual({3: 'fa:16:3e:a6:71:17'}, macs)
-        get_vf_guid_mock.assert_called_once_with('ib0', 3)
+        get_vf_guids_mock.assert_called_once_with('ib0', [3])
 
-    @mock.patch.object(ib_utils.net_dev_api, "get_vf_guid",
+    @mock.patch.object(ib_utils.net_dev_api, "get_vf_guids",
                        side_effect=api_exceptions.NetlinkAttrNotFoundError(""))
-    def test_get_vfs_macs_ib_mlnx5_sysfs(self, get_vf_guid_mock):
+    def test_get_vfs_macs_ib_mlnx5_sysfs(self, get_vf_guids_mock):
         with mock.patch('builtins.open', mock.mock_open(
                 read_data='fa:16:3e:00:00:a6:71:17\n')) as open_mock:
             macs = self.ib_utils.get_vfs_macs_ib(

@@ -65,3 +65,19 @@ def get_vf_guid(pf_ifname, vf_idx):
     NOTE: This operation does not need elevated privileges.
     """
     return __netdev_ops.get_vf_guid(pf_ifname, vf_idx)
+
+
+def get_vf_guids(pf_ifname, vf_idxs):
+    """Get the administrative GUIDs of several VFs of a PF
+
+    Reads the PF's VFs from the kernel once, so it is much faster than
+    calling get_vf_guid for each VF of a PF with many VFs.
+
+    :param pf_ifname: pf netdev name
+    :param vf_idxs: vf indexes
+    :returns: dict mapping each vf index to its GUID, as get_vf_guid
+              returns it
+
+    NOTE: This operation does not need elevated privileges.
+    """
+    return __netdev_ops.get_vf_guids(pf_ifname, vf_idxs)

@@ -126,11 +126,9 @@ class IbUtils(object):
 
     def _get_vfs_ib_mac_netdev_api(self, pf_net_name, vf_idxs):
         try:
-            macs_map = {}
-            for vf_idx in vf_idxs:
-                guid = net_dev_api.get_vf_guid(pf_net_name, vf_idx)
-                macs_map[vf_idx] = self._get_mac_from_guid(guid)
-            return macs_map
+            guids = net_dev_api.get_vf_guids(pf_net_name, vf_idxs)
+            return {vf_idx: self._get_mac_from_guid(guid)
+                    for vf_idx, guid in guids.items()}
         except api_exceptions.NetlinkAttrNotFoundError:
             return None
 
