@@ -25,6 +25,8 @@ class SdnMaintenance(model_base.BASEV2, model_base.HasId):
     state = sa.Column(sa.Enum(sdn_const.PENDING, sdn_const.PROCESSING),
                       nullable=False)
     processing_operation = sa.Column(sa.String(70))
+    # A token naming the maintenance run that holds the lock.
+    lock_owner = sa.Column(sa.String(36), nullable=True)
     lock_updated = sa.Column(sa.TIMESTAMP, nullable=False,
                              server_default=sa.func.now(),
                              onupdate=sa.func.now())

@@ -495,37 +495,101 @@ class DbTestCase(testlib_api.SqlTestCaseLight):
         with db_api.CONTEXT_WRITER.using(self.db_context):
             self.db_context.session.add(row)
 
-    def _test_maintenance_lock_unlock(self, db_func, existing_state,
-                                      expected_state, expected_result):
-        row = sdn_maintenance_db.SdnMaintenance(id='test',
-                                             state=existing_state)
-        self._add_row(row)
-
-        self.assertEqual(expected_result, db_func(self.db_context))
-        row = self.db_context.session.query(
+    def _maintenance_row(self):
+        self.db_context.session.expire_all()
+        return self.db_context.session.query(
             sdn_maintenance_db.SdnMaintenance).one()
-        self.assertEqual(expected_state, row['state'])
+
+    def _add_maintenance_row(self, state, owner=None):
+        self._add_row(sdn_maintenance_db.SdnMaintenance(
+            id='test', state=state, lock_owner=owner))
+
+    @db_api.CONTEXT_WRITER
+    def _age_maintenance_lock(self, context, seconds):
+        row = context.session.query(sdn_maintenance_db.SdnMaintenance).one()
+        now = context.session.execute(func.now()).scalar()
+        row.lock_updated = now - timedelta(seconds=seconds)
+        return row.lock_updated
 
     def test_lock_maintenance(self):
-        self._test_maintenance_lock_unlock(db.lock_maintenance,
-                                           sdn_const.PENDING,
-                                           sdn_const.PROCESSING,
-                                           True)
+        self._add_maintenance_row(sdn_const.PENDING)
+        old = self._age_maintenance_lock(self.db_context, 600)
+        owner = db.lock_maintenance(self.db_context, 3600)
+        self.assertTrue(owner)
+        row = self._maintenance_row()
+        self.assertEqual(sdn_const.PROCESSING, row.state)
+        self.assertEqual(owner, row.lock_owner)
+        self.assertGreater(row.lock_updated, old)
 
     def test_lock_maintenance_fails_when_processing(self):
-        self._test_maintenance_lock_unlock(db.lock_maintenance,
-                                           sdn_const.PROCESSING,
-                                           sdn_const.PROCESSING,
-                                           False)
+        self._add_maintenance_row(sdn_const.PROCESSING, 'other')
+        self.assertIsNone(db.lock_maintenance(self.db_context, 3600))
+        row = self._maintenance_row()
+        self.assertEqual(sdn_const.PROCESSING, row.state)
+        self.assertEqual('other', row.lock_owner)
+
+    def test_lock_maintenance_takes_over_stale_lock(self):
+        # A run that stopped while it held the lock.
+        self._add_maintenance_row(sdn_const.PROCESSING, 'stopped')
+        stale = self._age_maintenance_lock(self.db_context, 3601)
+        with mock.patch.object(db, 'LOG') as log:
+            owner = db.lock_maintenance(self.db_context, 3600)
+        self.assertTrue(owner)
+        self.assertNotEqual('stopped', owner)
+        log.warning.assert_called_once()
+        row = self._maintenance_row()
+        self.assertEqual(sdn_const.PROCESSING, row.state)
+        self.assertEqual(owner, row.lock_owner)
+        # Refreshed, so that no other run takes it over.
+        self.assertGreater(row.lock_updated, stale)
+        self.assertIsNone(db.lock_maintenance(self.db_context, 3600))
+
+    def test_lock_maintenance_leaves_lock_of_running_run(self):
+        self._add_maintenance_row(sdn_const.PROCESSING, 'running')
+        self._age_maintenance_lock(self.db_context, 3540)
+        self.assertIsNone(db.lock_maintenance(self.db_context, 3600))
+
+    def test_lock_maintenance_without_row(self):
+        self.assertIsNone(db.lock_maintenance(self.db_context, 3600))
+
+    def test_update_maintenance_operation_refreshes_lock(self):
+        self._add_maintenance_row(sdn_const.PROCESSING, 'me')
+        old = self._age_maintenance_lock(self.db_context, 600)
+
+        def op(context):
+            pass
+
+        self.assertTrue(db.update_maintenance_operation(
+            self.db_context, 'me', operation=op))
+        row = self._maintenance_row()
+        self.assertGreater(row.lock_updated, old)
+        self.assertEqual('op', row.processing_operation)
+
+    def test_update_maintenance_operation_of_other_owner(self):
+        # Another run took the lock over from this one.
+        self._add_maintenance_row(sdn_const.PROCESSING, 'other')
+        old = self._age_maintenance_lock(self.db_context, 600)
+        self.assertFalse(db.update_maintenance_operation(
+            self.db_context, 'me', operation=None))
+        self.assertEqual(old, self._maintenance_row().lock_updated)
 
     def test_unlock_maintenance(self):
-        self._test_maintenance_lock_unlock(db.unlock_maintenance,
-                                           sdn_const.PROCESSING,
-                                           sdn_const.PENDING,
-                                           True)
+        self._add_maintenance_row(sdn_const.PROCESSING, 'me')
+        self.assertTrue(db.unlock_maintenance(self.db_context, 'me'))
+        row = self._maintenance_row()
+        self.assertEqual(sdn_const.PENDING, row.state)
+        self.assertIsNone(row.lock_owner)
+
+    def test_unlock_maintenance_of_other_owner(self):
+        # A slow run must not release the lock of the run that took it
+        # over, or a third run could start alongside that one.
+        self._add_maintenance_row(sdn_const.PROCESSING, 'other')
+        self.assertFalse(db.unlock_maintenance(self.db_context, 'me'))
+        row = self._maintenance_row()
+        self.assertEqual(sdn_const.PROCESSING, row.state)
+        self.assertEqual('other', row.lock_owner)
 
     def test_unlock_maintenance_fails_when_pending(self):
-        self._test_maintenance_lock_unlock(db.unlock_maintenance,
-                                           sdn_const.PENDING,
-                                           sdn_const.PENDING,
-                                           False)
+        self._add_maintenance_row(sdn_const.PENDING)
+        self.assertFalse(db.unlock_maintenance(self.db_context, 'me'))
+        self.assertEqual(sdn_const.PENDING, self._maintenance_row().state)

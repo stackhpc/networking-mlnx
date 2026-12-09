@@ -100,3 +100,49 @@ class MaintenanceThreadTestCase(testlib_api.SqlTestCaseLight):
 
         # Make sure the callback event was called and not timed out
         self.assertTrue(callback_event.wait(timeout=5))
+
+    def _lock_row(self):
+        session = self.db_context.session
+        session.expire_all()
+        return session.query(sdn_maintenance_db.SdnMaintenance).one()
+
+    def test_run_releases_lock(self):
+        ran = []
+        self.maintenance_worker.register_operation(
+            lambda context: ran.append(self._lock_row().state))
+        self.maintenance_worker.run()
+        self.assertEqual([sdn_const.PROCESSING], ran)
+        row = self._lock_row()
+        self.assertEqual(sdn_const.PENDING, row.state)
+        self.assertIsNone(row.lock_owner)
+
+    @db_api.CONTEXT_WRITER
+    def _take_over_lock(self, context):
+        row = context.session.query(sdn_maintenance_db.SdnMaintenance).one()
+        row.lock_owner = 'other'
+
+    def test_run_stops_when_lock_taken_over(self):
+        # The run was so slow that another took its lock over: it must not
+        # start another operation or release the other run's lock.
+        def slow_op(context):
+            self._take_over_lock(self.db_context)
+
+        later_op = mock.Mock(__name__='later_op')
+        self.maintenance_worker.register_operation(slow_op)
+        self.maintenance_worker.register_operation(later_op)
+        self.maintenance_worker.run()
+
+        later_op.assert_not_called()
+        row = self._lock_row()
+        self.assertEqual(sdn_const.PROCESSING, row.state)
+        self.assertEqual('other', row.lock_owner)
+
+    def test_lock_timeout_follows_interval(self):
+        with mock.patch.object(maintenance.db, 'lock_maintenance',
+                               return_value=None) as lock:
+            self.maintenance_worker.execute_ops()
+            self.maintenance_worker.maintenance_interval = 7200
+            self.maintenance_worker.execute_ops()
+        self.assertEqual([mock.call(mock.ANY, maintenance.LOCK_TIMEOUT),
+                          mock.call(mock.ANY, 3 * 7200)],
+                         lock.call_args_list)

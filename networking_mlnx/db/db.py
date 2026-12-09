@@ -21,7 +21,9 @@ from neutron.plugins.ml2 import models as ml2_models
 from neutron_lib.api.definitions import portbindings
 from neutron_lib import constants as n_const
 from neutron_lib.db import api as db_api
+from oslo_log import log as logging
 from oslo_serialization import jsonutils
+from oslo_utils import uuidutils
 from sqlalchemy import and_
 from sqlalchemy import asc
 from sqlalchemy import func
@@ -32,6 +34,8 @@ from networking_mlnx.db.models import sdn_journal_db
 from networking_mlnx.db.models import sdn_maintenance_db
 from networking_mlnx.plugins.ml2.drivers.sdn import constants as sdn_const
 from networking_mlnx.plugins.ml2.drivers.sdn import exceptions as sdn_exc
+
+LOG = logging.getLogger(__name__)
 
 # The length of the sdn_journal.guid column.
 GUID_LENGTH = 255
@@ -687,45 +691,113 @@ def create_pending_row(context, object_type, object_uuid,
     context.session.add(row)
 
 
-def _update_maintenance_state(session, expected_state, state):
-    row = session.query(sdn_maintenance_db.SdnMaintenance).filter_by(
-        state=expected_state).with_for_update().one_or_none()
+def _is_maintenance_lock_stale(context, timeout):
+    table = sdn_maintenance_db.SdnMaintenance
+    if context.session.get_bind().dialect.name == 'mysql':
+        # MySQL gives TIMESTAMP values, and NOW(), in the session's time
+        # zone, which may have daylight saving time, when local times
+        # repeat or are skipped. Compare the seconds since the epoch that
+        # it stores instead.
+        updated = func.unix_timestamp(table.lock_updated)
+        now = func.unix_timestamp()
+        return context.session.query(
+            updated < now - timeout).limit(1).scalar()
+    now = context.session.execute(func.now()).scalar()
+    row = context.session.query(table).first()
+    return row.lock_updated < now - datetime.timedelta(seconds=timeout)
+
+
+@db_api.retry_if_session_inactive()
+@db_api.CONTEXT_WRITER
+def lock_maintenance(context, timeout):
+    """Take the maintenance lock, if no run holds it
+
+    A lock that its run hasn't refreshed for timeout seconds is taken over,
+    so that a run that stopped while holding it, for example because
+    neutron-periodic-workers was killed during it, doesn't stop maintenance,
+    such as deleting completed journal rows, for good.
+
+    :param timeout: seconds after which to take over a lock that its run
+                    hasn't refreshed
+
+    :returns: a token naming this run as the lock's owner, to pass to
+              update_maintenance_operation and unlock_maintenance, or None
+              if the lock wasn't taken
+    """
+    row = context.session.query(
+        sdn_maintenance_db.SdnMaintenance).with_for_update().first()
+    if row is None:
+        return None
+    if row.state == sdn_const.PROCESSING:
+        if not _is_maintenance_lock_stale(context, timeout):
+            return None
+        LOG.warning("Taking over the journal maintenance lock, which a run "
+                    "took or last refreshed at %(updated)s, during "
+                    "operation %(operation)s, and has held for more than "
+                    "%(timeout)s seconds since, so has probably stopped",
+                    {'updated': row.lock_updated,
+                     'operation': row.processing_operation,
+                     'timeout': timeout})
+    owner = uuidutils.generate_uuid()
+    row.state = sdn_const.PROCESSING
+    row.lock_owner = owner
+    row.processing_operation = None
+    # Refresh it, even if the state is unchanged.
+    row.lock_updated = func.now()
+    return owner
+
+
+def _get_owned_maintenance_lock(context, owner):
+    row = context.session.query(
+        sdn_maintenance_db.SdnMaintenance).with_for_update().first()
+    if row is None or row.state != sdn_const.PROCESSING:
+        LOG.warning("The journal maintenance lock isn't held, though this "
+                    "maintenance run took it")
+        return None
+    if row.lock_owner != owner:
+        LOG.warning("Another journal maintenance run has taken over the "
+                    "maintenance lock of this one, since this one didn't "
+                    "refresh it in time")
+        return None
+    return row
+
+
+@db_api.retry_if_session_inactive()
+@db_api.CONTEXT_WRITER
+def unlock_maintenance(context, owner):
+    """Release the maintenance lock, if this run still holds it
+
+    :param owner: the token lock_maintenance returned
+    :returns: True if the lock was released
+    """
+    row = _get_owned_maintenance_lock(context, owner)
     if row is None:
         return False
-
-    row.state = state
+    row.state = sdn_const.PENDING
+    row.lock_owner = None
+    row.processing_operation = None
     return True
 
 
 @db_api.retry_if_session_inactive()
 @db_api.CONTEXT_WRITER
-def lock_maintenance(context):
-    return _update_maintenance_state(context.session, sdn_const.PENDING,
-                                     sdn_const.PROCESSING)
+def update_maintenance_operation(context, owner, operation=None):
+    """Record the operation a maintenance run is starting
 
+    This refreshes the lock, showing that the run is still going.
 
-@db_api.retry_if_session_inactive()
-@db_api.CONTEXT_WRITER
-def unlock_maintenance(context):
-    return _update_maintenance_state(context.session, sdn_const.PROCESSING,
-                                     sdn_const.PENDING)
-
-
-@db_api.retry_if_session_inactive()
-@db_api.CONTEXT_WRITER
-def update_maintenance_operation(context, operation=None):
-    """Update the current maintenance operation details.
-
-    The function assumes the lock is held, so it mustn't be run outside of a
-    locked context.
+    :param owner: the token lock_maintenance returned
+    :param operation: the function of the operation
+    :returns: True if this run still holds the lock. If not, another run
+              took it over, and this one should stop.
     """
-    op_text = None
-    if operation:
-        op_text = operation.__name__
-
-    row = context.session.query(
-        sdn_maintenance_db.SdnMaintenance).one_or_none()
-    row.processing_operation = op_text
+    row = _get_owned_maintenance_lock(context, owner)
+    if row is None:
+        return False
+    row.processing_operation = operation.__name__ if operation else None
+    # Refresh it, even if the operation is the same as before.
+    row.lock_updated = func.now()
+    return True
 
 
 @db_api.retry_if_session_inactive()

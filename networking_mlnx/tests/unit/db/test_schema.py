@@ -23,6 +23,19 @@ from networking_mlnx.plugins.ml2.drivers.sdn import constants as sdn_const
 ALL_STATES = (sdn_const.PENDING, sdn_const.FAILED, sdn_const.PROCESSING,
               sdn_const.MONITORING, sdn_const.COMPLETED)
 
+MAINTENANCE_COLUMNS = [{'name': 'id', 'type': sa.String(36)},
+                       {'name': 'lock_owner', 'type': sa.String(36)}]
+
+
+def _columns(journal, maintenance=MAINTENANCE_COLUMNS):
+    tables = {'sdn_journal': journal, 'sdn_maintenance': maintenance}
+
+    def get_columns(table):
+        if isinstance(tables[table], Exception):
+            raise tables[table]
+        return tables[table]
+    return get_columns
+
 
 class CheckJournalStatesTestCase(testlib_api.SqlTestCaseLight):
 
@@ -33,10 +46,10 @@ class CheckJournalStatesTestCase(testlib_api.SqlTestCaseLight):
                    {'name': 'seqnum', 'type': sa.BigInteger()},
                    {'name': 'guid', 'type': sa.String(255)}]
         with mock.patch.object(sa, 'inspect') as inspect:
-            inspect.return_value.get_columns.return_value = columns
+            inspect.return_value.get_columns.side_effect = _columns(columns)
             schema.check_journal_states()
-        inspect.return_value.get_columns.assert_called_once_with(
-            'sdn_journal')
+        inspect.return_value.get_columns.assert_has_calls(
+            [mock.call('sdn_journal'), mock.call('sdn_maintenance')])
 
     def test_all_states(self):
         self._check_with_db_states(ALL_STATES)
@@ -63,7 +76,7 @@ class CheckJournalStatesTestCase(testlib_api.SqlTestCaseLight):
     def test_missing_state_column(self):
         columns = [{'name': 'id', 'type': sa.String(36)}]
         with mock.patch.object(sa, 'inspect') as inspect:
-            inspect.return_value.get_columns.return_value = columns
+            inspect.return_value.get_columns.side_effect = _columns(columns)
             e = self.assertRaises(schema.JournalSchemaError,
                                   schema.check_journal_states)
         self.assertIn('the sdn_journal table has no state column', str(e))
@@ -73,7 +86,7 @@ class CheckJournalStatesTestCase(testlib_api.SqlTestCaseLight):
         columns = [{'name': 'id', 'type': sa.String(36)},
                    {'name': 'state', 'type': mysql.ENUM(*ALL_STATES)}]
         with mock.patch.object(sa, 'inspect') as inspect:
-            inspect.return_value.get_columns.return_value = columns
+            inspect.return_value.get_columns.side_effect = _columns(columns)
             e = self.assertRaises(schema.JournalSchemaError,
                                   schema.check_journal_states)
         self.assertIn('the sdn_journal table has no seqnum column', str(e))
@@ -84,10 +97,33 @@ class CheckJournalStatesTestCase(testlib_api.SqlTestCaseLight):
                    {'name': 'state', 'type': mysql.ENUM(*ALL_STATES)},
                    {'name': 'seqnum', 'type': sa.BigInteger()}]
         with mock.patch.object(sa, 'inspect') as inspect:
-            inspect.return_value.get_columns.return_value = columns
+            inspect.return_value.get_columns.side_effect = _columns(columns)
             e = self.assertRaises(schema.JournalSchemaError,
                                   schema.check_journal_states)
         self.assertIn('the sdn_journal table has no guid column', str(e))
+
+    def _check_maintenance_columns(self, maintenance):
+        columns = [{'name': 'id', 'type': sa.String(36)},
+                   {'name': 'state', 'type': mysql.ENUM(*ALL_STATES)},
+                   {'name': 'seqnum', 'type': sa.BigInteger()},
+                   {'name': 'guid', 'type': sa.String(255)}]
+        with mock.patch.object(sa, 'inspect') as inspect:
+            inspect.return_value.get_columns.side_effect = _columns(
+                columns, maintenance)
+            return self.assertRaises(schema.JournalSchemaError,
+                                     schema.check_journal_states)
+
+    def test_missing_lock_owner_column(self):
+        # The schema before the migration that added the lock's owner.
+        e = self._check_maintenance_columns(
+            [{'name': 'id', 'type': sa.String(36)}])
+        self.assertIn('the sdn_maintenance table has no lock_owner column',
+                      str(e))
+
+    def test_missing_maintenance_table(self):
+        e = self._check_maintenance_columns(
+            sa_exc.NoSuchTableError('sdn_maintenance'))
+        self.assertIn('the sdn_maintenance table does not exist', str(e))
 
     def test_database_without_enums(self):
         # The unit test database is SQLite, which has no enum type.
