@@ -16,6 +16,7 @@ Contents:
    usage
    partition-keys
    devstack
+   journal-load-test
    live-migration
    contributing
    releasing
