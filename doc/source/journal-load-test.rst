@@ -27,6 +27,12 @@ and deletes any port that a failed request left. The fake host has no
 agent, so the ports never become ``ACTIVE``: the journal's own rows show
 how long it took to send them to the SDN controller.
 
+Meanwhile, a probe in a process of its own reads the network and lists a
+page of one of its ports, one request at a time, once a second, from
+``--probe-baseline`` seconds before the churn starts until it ends. It
+reports their latencies before and during the churn, to show whether the
+API stays responsive for its other users.
+
 With ``--db-url``, it also reports, from the Neutron database:
 
 * how long the journal took to send this run's rows, from being recorded
@@ -69,7 +75,7 @@ Things to know
   controller's partition key, and the controller refuses new ports with
   that GUID while it does. So each run uses its own GUIDs, and deletes the
   ports that failed requests left. If a run is interrupted, for example
-  with Ctrl-C, which also waits for the workers' current requests, delete
+  with Ctrl-C, which also waits for the workers to finish their cycles, delete
   the ports named ``journal-churn-*`` yourself.
 * The journal's latency also depends on how many rows it holds: completed
   rows are kept for ``[sdn] completed_rows_retention``. Runs soon after one

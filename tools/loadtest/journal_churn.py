@@ -18,7 +18,9 @@
 Each worker repeatedly creates a baremetal port with a DHCP client ID on an
 InfiniBand network, bound to a fake host, which records a journal POST,
 holds it as a node being cleaned would, then deletes it, which records a
-journal DELETE. It reports the API latencies. With --db-url, it also
+journal DELETE. It reports the API latencies, and those of a probe that
+reads the network and lists one of its ports once a second, before and during
+the churn, to show how other users of the API fare. With --db-url, it also
 reports how long the journal took to send this run's rows to the SDN
 controller, and the InnoDB lock waits and deadlocks meanwhile.
 
@@ -29,6 +31,7 @@ the network's partition key.
 
 import argparse
 import collections
+import multiprocessing
 import random
 import statistics
 import threading
@@ -118,6 +121,88 @@ class Churn(object):
         return len(left), failed
 
 
+class Probe(object):
+    """Time another client's reads of the API while the churn runs
+
+    In a process of its own, so that the churn's client threads don't slow
+    its client down, and one request at a time, so that while requests are
+    slow there are fewer samples, not more requests queued. It lists one
+    page, of one of the network's ports, so that the size of the list
+    doesn't change with the churn.
+    """
+
+    LABELS = ('show network', 'list ports')
+
+    def __init__(self, args):
+        self.args = args
+        context = multiprocessing.get_context('spawn')
+        self._ready = context.Event()
+        self._stop = context.Event()
+        self._results = context.Queue()
+        self._process = context.Process(
+            target=self._run,
+            args=(args.cloud, args.network, self._ready, self._stop,
+                  self._results),
+            daemon=True)
+        self.latencies = collections.defaultdict(list)
+        self.errors = collections.Counter()
+
+    @staticmethod
+    def _run(cloud, network, ready, stop, results):
+        conn = openstack.connect(cloud=cloud)
+        conn.authorize()
+        conn.network.get_endpoint()
+        requests = (
+            ('show network', lambda: conn.network.get_network(network)),
+            ('list ports', lambda: next(iter(conn.network.ports(
+                network_id=network, limit=1)), None)))
+        ready.set()
+        samples = []
+        while True:
+            cycle = time.monotonic()
+            for label, request in requests:
+                # Each sample is when the request started, and how long it
+                # took, or why it failed.
+                start = time.monotonic()
+                try:
+                    request()
+                except Exception as e:
+                    samples.append((start, label, None,
+                                    '%s: %s' % (type(e).__name__, e)))
+                else:
+                    samples.append((start, label,
+                                    time.monotonic() - start, None))
+            if stop.wait(max(0, 1 - (time.monotonic() - cycle))):
+                break
+        results.put(samples)
+
+    def start(self):
+        self._process.start()
+        if not self._ready.wait(120):
+            raise RuntimeError('the probe could not connect to the API')
+
+    def stop(self, churn_start, churn_end):
+        """Sort the samples into before and during the churn
+
+        time.monotonic() is the system's monotonic clock, which the probe's
+        process shares.
+        """
+        self._stop.set()
+        samples = self._results.get(timeout=300)
+        self._process.join(10)
+        for start, label, latency, error in samples:
+            if start < churn_start:
+                phase = 'before'
+            elif start < churn_end:
+                phase = 'during'
+            else:
+                continue
+            if error:
+                self.errors[(phase, label, error[:200])] += 1
+            else:
+                self.latencies[(phase, label)].append(latency)
+
+
 class JournalMonitor(object):
     """Read the journal and InnoDB's lock counters, without writing"""
 
@@ -202,9 +287,9 @@ class JournalMonitor(object):
 
 def summary(name, values, precision=2):
     if not values:
-        return '%-8s none' % name
+        return '%-12s none' % name
     values = sorted(values)
-    return '%-8s n=%d median=%.*fs p95=%.*fs max=%.*fs' % (
+    return '%-12s n=%d median=%.*fs p95=%.*fs max=%.*fs' % (
         name, len(values), precision, statistics.median(values),
         precision, values[int(0.95 * (len(values) - 1))],
         precision, values[-1])
@@ -216,6 +301,13 @@ def _count(value):
     if not 1 <= count <= 65536:
         raise argparse.ArgumentTypeError('must be from 1 to 65536')
     return count
+
+
+def _seconds(value):
+    seconds = float(value)
+    if seconds < 0:
+        raise argparse.ArgumentTypeError('must not be negative')
+    return seconds
 
 
 def parse_args():
@@ -234,6 +326,9 @@ def parse_args():
                              '65536 (default: 5)')
     parser.add_argument('--hold', type=float, default=5,
                         help='seconds to keep each port (default: 5)')
+    parser.add_argument('--probe-baseline', type=_seconds, default=30,
+                        help='seconds to probe the API before the churn '
+                             'starts (default: 30)')
     parser.add_argument('--db-url',
                         help='SQLAlchemy URL of the Neutron database, such '
                              'as mysql+pymysql://user:password@host/neutron, '
@@ -256,16 +351,28 @@ def main():
         before = monitor.counters()
         monitor.start_sampling()
 
+    probe = Probe(args)
+    probe.start()
+    time.sleep(args.probe_baseline)
+
     start = time.monotonic()
     churn.churn()
+    end = time.monotonic()
+    probe.stop(start, end)
     print('run %02x: %d workers x %d cycles, holding ports %gs, took %.0fs' %
-          (churn.run, args.workers, args.cycles, args.hold,
-           time.monotonic() - start))
+          (churn.run, args.workers, args.cycles, args.hold, end - start))
     for name in ('create', 'delete'):
         print(summary(name, churn.latencies[name]))
     print('errors: %d' % len(churn.errors))
     for error in churn.errors[:10]:
         print('  ' + error[:300])
+    print('probe, %gs before the churn and during it:' % args.probe_baseline)
+    for phase in ('before', 'during'):
+        for label in Probe.LABELS:
+            print('  %s %s' % (phase, summary(
+                label, probe.latencies[(phase, label)], precision=3)))
+    for (phase, label, error), count in sorted(probe.errors.items()):
+        print('  %s %s: %d failed: %s' % (phase, label, count, error))
     left, failed = churn.delete_leftovers()
     print('ports left by failed requests: %d, failed to delete: %d' %
           (left, failed))
