@@ -42,13 +42,17 @@ class JournalCleanup(object):
             # row exists no other port with that GUID is added to a
             # partition key. An operator deletes the row once the GUID has
             # been removed from the partition key.
-            db.delete_rows_by_state_and_time(
+            completed = db.delete_rows_by_state_and_time(
                 context, sdn_const.COMPLETED,
                 timedelta(seconds=self._rows_retention))
-            db.delete_rows_by_state_and_time(
+            failed = db.delete_rows_by_state_and_time(
                 context, sdn_const.FAILED,
                 timedelta(seconds=self._rows_retention),
                 keep_port_deletes=True)
+            if completed or failed:
+                LOG.info("Deleted %(completed)s completed and %(failed)s "
+                         "failed journal rows",
+                         {'completed': completed, 'failed': failed})
 
     def cleanup_processing_rows(self, context):
         row_count = db.reset_processing_rows(context, self._processing_timeout)

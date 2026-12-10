@@ -33,7 +33,8 @@ class SdnJournal(model_base.BASEV2, model_base.HasId):
         # locking: a locking read of a range of it would also lock the gaps
         # that ML2 inserts new rows into, until the transaction ended. See
         # db.get_oldest_valid_pending_db_row_with_lock(). The maintenance
-        # task's cleanup does lock a range of it, but only briefly.
+        # task's cleanup reads it without locking too, see
+        # db.delete_rows_by_state_and_time().
         sa.Index('ix_sdn_journal_state_last_retried', 'state',
                  'last_retried'),
         sa.Index('ix_sdn_journal_guid', 'guid'),

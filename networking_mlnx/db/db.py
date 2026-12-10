@@ -800,20 +800,68 @@ def update_maintenance_operation(context, owner, operation=None):
     return True
 
 
-@db_api.retry_if_session_inactive()
-@db_api.CONTEXT_WRITER
+# How many journal rows to delete in each transaction. A row's data can
+# be a few kilobytes.
+DELETE_BATCH_SIZE = 1000
+
+
 def delete_rows_by_state_and_time(context, state, time_delta,
                                   keep_port_deletes=False):
-    now = context.session.execute(func.now()).scalar()
-    query = context.session.query(sdn_journal_db.SdnJournal).filter(
-        sdn_journal_db.SdnJournal.state == state,
-        sdn_journal_db.SdnJournal.last_retried < now - time_delta)
+    """Delete the rows in a state that were last retried a while ago
+
+    The rows are deleted in batches of DELETE_BATCH_SIZE, each in its own
+    transaction, so that deleting many, for example after a backlog or
+    after maintenance didn't run for a while, doesn't hold locks for long,
+    or make a transaction bigger than Galera's wsrep_max_ws_size, which
+    would fail it every time.
+
+    :returns: the number of rows deleted
+    """
+    total = 0
+    while True:
+        found, deleted = _delete_rows_batch(context, state, time_delta,
+                                            keep_port_deletes)
+        total += deleted
+        if found < DELETE_BATCH_SIZE:
+            return total
+
+
+def _expired_rows_filter(query, state, older_than, keep_port_deletes):
+    journal = sdn_journal_db.SdnJournal
+    query = query.filter(journal.state == state,
+                         journal.last_retried < older_than)
     if keep_port_deletes:
         query = query.filter(not_(and_(
-            sdn_journal_db.SdnJournal.object_type == sdn_const.PORT,
-            sdn_journal_db.SdnJournal.operation == sdn_const.DELETE)))
-    query.delete(synchronize_session=False)
+            journal.object_type == sdn_const.PORT,
+            journal.operation == sdn_const.DELETE)))
+    return query
+
+
+@db_api.retry_if_session_inactive()
+@db_api.CONTEXT_WRITER
+def _delete_rows_batch(context, state, time_delta, keep_port_deletes):
+    """Delete a batch of expired rows
+
+    :returns: the number of rows found, which may be more than were
+              deleted, and the number deleted
+    """
+    journal = sdn_journal_db.SdnJournal
+    older_than = context.session.execute(func.now()).scalar() - time_delta
+    # Read the IDs without locking, so as not to lock a range of the
+    # index, then lock only the rows deleted, by their primary key. The
+    # rows are filtered again as they are deleted, in case one changed
+    # since it was read.
+    ids = [row.id for row in _expired_rows_filter(
+        context.session.query(journal.id), state, older_than,
+        keep_port_deletes).limit(DELETE_BATCH_SIZE)]
+    if not ids:
+        return 0, 0
+    deleted = _expired_rows_filter(
+        context.session.query(journal).filter(journal.id.in_(ids)),
+        state, older_than, keep_port_deletes).delete(
+        synchronize_session=False)
     context.session.expire_all()
+    return len(ids), deleted
 
 
 @db_api.retry_if_session_inactive()

@@ -461,6 +461,79 @@ class DbTestCase(testlib_api.SqlTestCaseLight):
     def test_delete_completed_rows_wrong_state(self):
         self._test_delete_rows_by_state_and_time(10, 8, sdn_const.PENDING, 1)
 
+    @db_api.CONTEXT_WRITER
+    def _add_old_rows(self, context, count, state, object_type='Port',
+                      operation=sdn_const.POST):
+        now = context.session.execute(func.now()).scalar()
+        for i in range(count):
+            context.session.add(sdn_journal_db.SdnJournal(
+                object_type=object_type,
+                object_uuid='%s-%s-%s-%d' % (state, object_type, operation, i),
+                operation=operation, state=state, seqnum=i + 1,
+                created_at=now - timedelta(hours=1),
+                last_retried=now - timedelta(hours=1)))
+
+    def test_delete_rows_in_batches(self):
+        self._add_old_rows(self.db_context, 7, sdn_const.COMPLETED)
+        self._add_old_rows(self.db_context, 2, sdn_const.PENDING)
+        with mock.patch.object(db, 'DELETE_BATCH_SIZE', 3), \
+                mock.patch.object(db, '_delete_rows_batch',
+                                  wraps=db._delete_rows_batch) as batch:
+            self.assertEqual(7, db.delete_rows_by_state_and_time(
+                self.db_context, sdn_const.COMPLETED, timedelta(seconds=60)))
+        # 3, 3, then 1, which is fewer than a batch.
+        self.assertEqual(3, batch.call_count)
+        self.assertEqual(
+            [sdn_const.PENDING] * 2,
+            [row.state for row in db.get_all_db_rows(self.db_context)])
+
+    def test_delete_rows_full_last_batch(self):
+        self._add_old_rows(self.db_context, 6, sdn_const.COMPLETED)
+        with mock.patch.object(db, 'DELETE_BATCH_SIZE', 3):
+            self.assertEqual(6, db.delete_rows_by_state_and_time(
+                self.db_context, sdn_const.COMPLETED, timedelta(seconds=60)))
+        self.assertEqual([], db.get_all_db_rows(self.db_context))
+
+    def test_delete_rows_keeps_port_deletes(self):
+        self._add_old_rows(self.db_context, 2, sdn_const.FAILED)
+        self._add_old_rows(self.db_context, 1, sdn_const.FAILED,
+                           operation=sdn_const.DELETE)
+        self._add_old_rows(self.db_context, 1, sdn_const.FAILED,
+                           object_type=sdn_const.NETWORK,
+                           operation=sdn_const.DELETE)
+        self.assertEqual(3, db.delete_rows_by_state_and_time(
+            self.db_context, sdn_const.FAILED, timedelta(seconds=60),
+            keep_port_deletes=True))
+        [row] = db.get_all_db_rows(self.db_context)
+        self.assertEqual((sdn_const.PORT, sdn_const.DELETE),
+                         (row.object_type, row.operation))
+
+    def test_delete_rows_skips_row_changed_after_read(self):
+        # A failed row was sent again, and failed again, between the read
+        # of its ID and the delete: it is kept for its retention again.
+        self._add_old_rows(self.db_context, 3, sdn_const.FAILED)
+        real_filter = db._expired_rows_filter
+        calls = []
+
+        def expired_rows_filter(query, *args):
+            calls.append(args)
+            if len(calls) == 2:
+                with db_api.CONTEXT_WRITER.using(self.db_context):
+                    row = self.db_context.session.query(
+                        sdn_journal_db.SdnJournal).first()
+                    row.last_retried = func.now()
+            return real_filter(query, *args)
+
+        with mock.patch.object(db, 'DELETE_BATCH_SIZE', 3), \
+                mock.patch.object(db, '_expired_rows_filter',
+                                  side_effect=expired_rows_filter):
+            self.assertEqual(2, db.delete_rows_by_state_and_time(
+                self.db_context, sdn_const.FAILED, timedelta(seconds=60)))
+        self.assertEqual(1, len(db.get_all_db_rows(self.db_context)))
+        # The read and the delete of the full batch, which found 3, so it
+        # read again, and found none.
+        self.assertEqual(3, len(calls))
+
     def test_valid_retry_count(self):
         self._test_retry_count(1, 1, 1, sdn_const.PENDING)
 

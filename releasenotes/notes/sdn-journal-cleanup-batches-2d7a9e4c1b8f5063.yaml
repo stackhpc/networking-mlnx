@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    The ``mlnx_sdn_assist`` journal's maintenance task now deletes completed
+    and failed journal rows in batches of 1000, each in its own
+    transaction, instead of in one transaction. After a backlog, or after
+    maintenance hasn't run for a while, there can be millions of rows to
+    delete. One transaction for all of them held its locks until it ended,
+    and on Galera, once the rows came to more than ``wsrep_max_ws_size``
+    (2 GiB by default, about a million rows), failed every time, so the
+    ``sdn_journal`` table kept growing.
