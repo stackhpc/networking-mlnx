@@ -1,0 +1,13 @@
+---
+fixes:
+  - |
+    ``neutron-mlnx-agent`` no longer gives a virtual function whose MAC
+    address ``eswitchd`` can't read yet, before the instance's driver has
+    bound it, the MAC address of a port bound to another host. Neutron sends
+    every agent the updates of every port, and on hosts with the same
+    hardware, virtual functions have the same PCI slots, so the agent could
+    take the MAC address from another host's port with the same PCI slot.
+    It then asked the Neutron server for that port, which isn't bound to
+    this host, and left the virtual function unconfigured, and its own port
+    down, until ``eswitchd`` could read its MAC address. It now only takes
+    MAC addresses from the updates of ports bound to its own host.

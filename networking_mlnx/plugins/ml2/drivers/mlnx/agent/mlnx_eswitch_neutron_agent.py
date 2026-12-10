@@ -286,13 +286,21 @@ class MlnxEswitchRpcCallbacks(sg_rpc.SecurityGroupAgentRpcCallbackMixin):
     def port_update(self, context, **kwargs):
         port = kwargs.get('port')
         mac = port['mac_address']
-        self.agent.ports_changed(host=port.get(portbindings.HOST_ID),
-                                 mac=mac)
+        host = port.get(portbindings.HOST_ID)
+        self.agent.ports_changed(host=host, mac=mac)
         pci_slot = None
         if port.get(portbindings.PROFILE):
             pci_slot = port[portbindings.PROFILE].get('pci_slot')
 
-        if pci_slot:
+        if pci_slot and host != self.agent.conf.host:
+            # Neutron sends every agent the updates of every port. Hosts with
+            # the same hardware have VFs with the same PCI slots, so another
+            # host's port mustn't give its mac to a VF here, see
+            # MlnxEswitchNeutronAgent.fix_eswitchd_vnic_macs().
+            LOG.debug("port_update RPC received for port %(id)s, bound to "
+                      "host %(host)s, not this one. skipping",
+                      {'id': port['id'], 'host': host})
+        elif pci_slot:
             self.agent.add_port_update((mac, pci_slot))
             LOG.debug("port_update RPC received for port: %(id)s with MAC "
                       "%(mac)s and PCI slot %(pci_slot)s slot",

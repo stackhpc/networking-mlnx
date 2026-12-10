@@ -95,9 +95,11 @@ class TestMlnxEswitchRpcCallbacks(base.BaseTestCase):
                 agent)
 
     def test_port_update(self):
+        self.rpc_callbacks.agent.conf.host = 'host1'
         port = {
             'id': '806f1a00-77cf-4331-9c2d-93e4c321f31d',
             'mac_address': '10:20:30:40:50:60',
+            'binding:host_id': 'host1',
             'binding:profile': {'pci_slot': '0000:05:00.3'}
         }
         add_port_update = self.rpc_callbacks.agent.add_port_update
@@ -105,7 +107,29 @@ class TestMlnxEswitchRpcCallbacks(base.BaseTestCase):
         add_port_update.assert_called_once_with(
             (port['mac_address'], port['binding:profile']['pci_slot']))
         self.rpc_callbacks.agent.ports_changed.assert_called_once_with(
-            host=None, mac=port['mac_address'])
+            host='host1', mac=port['mac_address'])
+
+    def test_port_update_of_port_on_other_host(self):
+        # Another host's VF can have the same PCI slot as one here.
+        self.rpc_callbacks.agent.conf.host = 'host1'
+        port = {
+            'id': '806f1a00-77cf-4331-9c2d-93e4c321f31d',
+            'mac_address': '10:20:30:40:50:60',
+            'binding:host_id': 'host2',
+            'binding:profile': {'pci_slot': '0000:05:00.3'}
+        }
+        self.rpc_callbacks.port_update('context', port=port)
+        self.rpc_callbacks.agent.add_port_update.assert_not_called()
+        self.rpc_callbacks.agent.ports_changed.assert_called_once_with(
+            host='host2', mac=port['mac_address'])
+
+    def test_port_update_of_unbound_port(self):
+        self.rpc_callbacks.agent.conf.host = 'host1'
+        port = {'id': 'port-id', 'mac_address': '10:20:30:40:50:60',
+                'binding:host_id': '',
+                'binding:profile': {'pci_slot': '0000:05:00.3'}}
+        self.rpc_callbacks.port_update('context', port=port)
+        self.rpc_callbacks.agent.add_port_update.assert_not_called()
 
     def test_port_update_notes_change(self):
         port = {'id': 'port-id', 'mac_address': '10:20:30:40:50:60',
@@ -445,6 +469,26 @@ class TestEswitchAgent(base.BaseTestCase):
     def test_add_port_update(self):
         self.agent.add_port_update(self.VNIC_PORT_1)
         self.assertEqual(set([self.VNIC_PORT_1]), self.agent.updated_ports)
+
+    def test_port_update_of_other_host_keeps_mac_cache(self):
+        callbacks = mlnx_eswitch_neutron_agent.MlnxEswitchRpcCallbacks(
+            'context', self.agent, self.agent)
+        here = self.agent.conf.host
+        for host, mac in ((here, '10:20:30:40:50:60'),
+                          ('other-host', '11:21:31:41:51:61')):
+            callbacks.port_update('context', port={
+                'id': 'port-%s' % host, 'mac_address': mac,
+                'binding:host_id': host,
+                'binding:profile': {'pci_slot': '0000:05:00.3'}})
+        # eswitchd can't read the VF's mac yet, so the agent takes it from
+        # the update of the port on this host.
+        self.agent.eswitch.get_vnics.return_value = {
+            ('00:00:00:00:00:00', '0000:05:00.3')}
+        port_info = self.agent.scan_ports(
+            {'current': set(), 'added': set(), 'removed': set(),
+             'updated': set()}, sync=False)
+        self.assertEqual({('10:20:30:40:50:60', '0000:05:00.3')},
+                         port_info['current'])
 
     def test_port_update_during_scan_is_not_lost(self):
         adding = threading.Event()
