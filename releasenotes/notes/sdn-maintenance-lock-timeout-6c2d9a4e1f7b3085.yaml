@@ -1,0 +1,23 @@
+---
+upgrade:
+  - |
+    A database migration adds a ``lock_owner`` column to the
+    ``sdn_maintenance`` table. Run ``neutron-db-manage --subproject
+    networking-mlnx upgrade head`` before upgrading ``neutron-server``:
+    when ``[sdn] sync_enabled`` is true, ``neutron-server`` refuses to start
+    without it. Until every ``neutron-server`` is upgraded, a maintenance
+    run of an older version that takes more than an hour can still release
+    the lock of a newer run that took it over.
+fixes:
+  - |
+    The ``mlnx_sdn_assist`` journal's maintenance task, which deletes
+    completed journal rows, sends rows stuck in ``processing`` again and
+    retries failed port deletions, no longer stops for good if
+    ``neutron-periodic-workers`` is stopped or killed during a run, for
+    example when its container is restarted. The run left its lock in the
+    ``sdn_maintenance`` table held, so no later run started, and the
+    ``sdn_journal`` table grew without bound. A lock that its run hasn't
+    refreshed for an hour, or for three ``[sdn] maintenance_interval``
+    periods if that is longer, is now taken over, with a warning in the log.
+    This includes a lock left held before the upgrade. A run that was only
+    slow, and whose lock was taken over, stops before its next operation.

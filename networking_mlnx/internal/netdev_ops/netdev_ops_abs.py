@@ -59,3 +59,13 @@ class NetDevOperations(object):
         :returns guid: 64bit guid str in xx:xx:xx:xx:xx:xx:xx:xx format
                           where x is a hexadecimal digit.
         """
+
+    @abc.abstractmethod
+    def get_vf_guids(self, pf_ifname, vf_idxs):
+        """Get the administrative GUIDs of several VFs of a PF
+
+        :param pf_ifname: pf netdev name
+        :param vf_idxs: vf indexes
+        :returns: dict mapping each vf index to its GUID, as get_vf_guid
+                  returns it
+        """

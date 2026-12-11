@@ -1,0 +1,19 @@
+---
+upgrade:
+  - |
+    A database migration adds a ``guid`` column, and an index on it, to the
+    ``sdn_journal`` table. Run
+    ``neutron-db-manage --subproject networking-mlnx upgrade head`` before
+    upgrading ``neutron-server``: until it has run, ``neutron-server``
+    refuses to start, since every port and network operation would fail.
+    Adding the column and its index takes longer the more rows the table
+    has; on Galera, it blocks writes to the cluster meanwhile.
+fixes:
+  - |
+    The ``mlnx_sdn_assist`` journal no longer reads the data of every port
+    deletion still in progress, or failed, each time it sends a port, to
+    find the deletions of ports with the same GUID. With many ports deleted
+    at once, for example while Ironic cleans many nodes, that slowed the
+    journal down. It now records each port's GUID in its own column, and
+    reads only the deletions with the same GUID, and those recorded before
+    the upgrade, which have none.

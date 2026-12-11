@@ -1,0 +1,17 @@
+---
+upgrade:
+  - |
+    While a VF waits for its port to become ``ACTIVE``,
+    ``neutron-mlnx-agent`` now asks the Neutron server for the ports bound
+    to its host less often the longer the VF has waited: at every
+    ``[AGENT] polling_interval`` at first (for about 30 seconds with the
+    default of 2), then after a tenth of the time the VF has waited, and at
+    least every 10 seconds. With a ``polling_interval`` of 10 or more, it
+    still asks at every interval.
+    This cuts the load on the Neutron server when many hosts boot instances
+    at once, by about three quarters for a VF that waits the whole 10
+    minutes. A VF whose port takes longer than about 30 seconds to become
+    ``ACTIVE``, for example while the SDN controller is busy, may have its
+    link enabled up to 10 seconds later than before. A VF that is newly
+    attached, or a port change that Neutron sends the agent, is still
+    checked at once.

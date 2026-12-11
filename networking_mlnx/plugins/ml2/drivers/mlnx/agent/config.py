@@ -44,6 +44,19 @@ agent_opts = [
     cfg.IntOpt('polling_interval', default=2,
                help=_("The number of seconds the agent will wait between "
                       "polling for local device changes.")),
+    cfg.IntOpt('link_state_resync_interval', default=60, min=1,
+               help=_("The longest time, in seconds, between two checks of "
+                      "the ports bound to this host, which decide whether "
+                      "the links of their virtual functions are enabled. "
+                      "Each check asks the Neutron server for all of the "
+                      "host's direct ports. The agent also checks them for "
+                      "up to 10 minutes while a virtual function waits for "
+                      "its port to become ACTIVE: at every polling interval "
+                      "at first, then after a tenth of the time it has "
+                      "waited, and at least every 10 seconds. It checks "
+                      "them as soon as a virtual function is "
+                      "attached or Neutron sends it a change to a port of "
+                      "the host.")),
 ]
 
 

@@ -1,0 +1,25 @@
+---
+upgrade:
+  - |
+    A database migration adds an index on the ``state`` and
+    ``last_retried`` columns of the ``sdn_journal`` table. Run
+    ``neutron-db-manage --subproject networking-mlnx upgrade head`` before
+    upgrading ``neutron-server``. Adding the index takes longer the more
+    rows the table has; on Galera, it blocks writes to the cluster
+    meanwhile. It skips the index if the table already has one with the
+    same name, ``ix_sdn_journal_state_last_retried``.
+fixes:
+  - |
+    The ``mlnx_sdn_assist`` journal no longer locks every row of the
+    ``sdn_journal`` table, and the gaps between them, to pick each row to
+    send to the SDN controller. It reads the oldest pending rows without
+    locking them, and then locks the one that it sends by its ID. Binding or
+    deleting a port on a synced network, which records a journal row,
+    waited for that lock, so that creating ports took several seconds while
+    many ports were created and deleted at once, for example while Ironic
+    cleaned many nodes. Picking a row also read every row of the table, which
+    keeps completed rows for ``[sdn] completed_rows_retention`` seconds and
+    failed rows until an operator deals with them, so the journal sent
+    only about two rows a second with 20,000 rows in the table, and ports
+    took minutes to become ``ACTIVE``. It now reads only the rows in the
+    state that it looks for.

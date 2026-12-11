@@ -1,0 +1,9 @@
+# Packages that the tests need, besides Python packages.
+# More info at: https://docs.opendev.org/opendev/bindep/latest/readme.html
+
+# MySQL database for the tests that need it, which tools/test-setup.sh sets
+# up.
+mariadb [platform:rpm test]
+mariadb-server [platform:rpm platform:redhat platform:debian test]
+mysql-client [platform:dpkg !platform:debian test]
+mysql-server [platform:dpkg !platform:debian test]

@@ -1,0 +1,8 @@
+---
+fixes:
+  - |
+    ``eswitchd`` now reads the GUIDs of all the VFs of a ConnectX-4 or later
+    PF from the kernel at once, instead of reading the PF's whole VF list
+    again for each VF. ``neutron-mlnx-agent`` asks for them every few
+    seconds, and the CPU time this took grew with the square of the number
+    of VFs.

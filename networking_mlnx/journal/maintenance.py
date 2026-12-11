@@ -22,6 +22,12 @@ from networking_mlnx.db import db
 
 LOG = logging.getLogger(__name__)
 
+# The least time since a maintenance run last refreshed its lock, as it
+# started or as it started an operation, after which another run takes the
+# lock over, assuming that the run has stopped. It is also at least three
+# maintenance intervals.
+LOCK_TIMEOUT = 3600
+
 
 class MaintenanceWorker(PeriodicWorker):
     def __init__(self):
@@ -35,11 +41,10 @@ class MaintenanceWorker(PeriodicWorker):
     def _execute_op(self, operation, context):
         op_details = operation.__name__
         if operation.__doc__:
-            op_details += " (%s)" % operation.func_doc
+            op_details += " (%s)" % operation.__doc__
 
         try:
             LOG.info("Starting maintenance operation %s.", op_details)
-            db.update_maintenance_operation(context, operation=operation)
             operation(context=context)
             LOG.info("Finished maintenance operation %s.", op_details)
         except Exception:
@@ -49,17 +54,29 @@ class MaintenanceWorker(PeriodicWorker):
     def execute_ops(self):
         LOG.info("Starting journal maintenance run.")
         db_context = context.get_admin_context()
-        if not db.lock_maintenance(db_context):
+        owner = db.lock_maintenance(
+            db_context,
+            max(LOCK_TIMEOUT, 3 * self.maintenance_interval))
+        if not owner:
             LOG.info("Maintenance already running, aborting.")
             return
 
+        lost_lock = False
         try:
             for operation in self.maintenance_ops:
+                # Stop if this run took so long that another took over.
+                if not db.update_maintenance_operation(
+                        db_context, owner, operation=operation):
+                    lost_lock = True
+                    break
                 self._execute_op(operation, db_context)
         finally:
-            db.update_maintenance_operation(db_context, operation=None)
-            db.unlock_maintenance(db_context)
-            LOG.info("Finished journal maintenance run.")
+            if lost_lock:
+                LOG.warning("Stopped journal maintenance run, which lost its "
+                            "lock.")
+            else:
+                db.unlock_maintenance(db_context, owner)
+                LOG.info("Finished journal maintenance run.")
 
     def register_operation(self, f):
         """Register a function to be run by the maintenance thread.

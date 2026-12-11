@@ -91,6 +91,22 @@ class IpCommand(netdev_ops_abs.NetDevOperations):
         NOTE: while there are two GUIDs assigned per VF (port and node GUID)
         we assume they are the same and return just one value.
         """
+        return self.get_vf_guids(pf_ifname, [vf_idx])[vf_idx]
+
+    def get_vf_guids(self, pf_ifname, vf_idxs):
+        """Get the administrative GUIDs of several VFs of a PF
+
+        The PF's VF list is read from the kernel once, however many VFs are
+        asked for: reading it once per VF made reading all of a PF's VFs
+        take time quadratic in their number.
+
+        :param pf_ifname: pf netdev name
+        :param vf_idxs: vf indexes
+        :returns: dict mapping each vf index to its GUID, as get_vf_guid
+                  returns it
+        """
+        if not vf_idxs:
+            return {}
         with pyroute2.IPRoute() as ip:
             try:
                 link_idx = ip.link_lookup(ifname=pf_ifname)[0]
@@ -100,8 +116,14 @@ class IpCommand(netdev_ops_abs.NetDevOperations):
             except pyroute2.NetlinkError as e:
                 raise exceptions.NetlinkRuntimeError(e)
 
-        vf_attr = (attrs.get_attr('IFLA_VFINFO_LIST').
-                   get_attrs("IFLA_VF_INFO"))[int(vf_idx)]
+        vf_attrs = (attrs.get_attr('IFLA_VFINFO_LIST').
+                    get_attrs("IFLA_VF_INFO"))
+        return {vf_idx: self._get_guid_of_vf(pf_ifname, vf_idx,
+                                             vf_attrs[int(vf_idx)])
+                for vf_idx in vf_idxs}
+
+    @staticmethod
+    def _get_guid_of_vf(pf_ifname, vf_idx, vf_attr):
         node_guid_attr = vf_attr.get_attr("IFLA_VF_IB_NODE_GUID")
         port_guid_attr = vf_attr.get_attr("IFLA_VF_IB_PORT_GUID")
 
